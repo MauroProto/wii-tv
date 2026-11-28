@@ -126,7 +126,7 @@ final class HdmiDeviceResolver {
         }
 
         String lower = s.toLowerCase(Locale.ROOT);
-        if (lower.equals("nintendoswitch") || lower.equals("nintendo switch") || lower.equals("switch")) {
+        if (lower.equals("nintendoswitch") || lower.equals("nintendo switch")) {
             return "Nintendo Switch";
         }
         if (lower.equals("playstation5") || lower.equals("playstation 5") || lower.equals("ps5")) {
@@ -263,7 +263,10 @@ final class HdmiDeviceResolver {
             for (TvInputInfo child : inputs) {
                 if (child == null || !activeHdmiId.equals(child.getParentId())) continue;
                 String name = extractFromTvInputInfo(context, child, tvModel, true);
-                if (name != null) return name;
+                if (name != null) {
+                    Log.i(TAG, "Resolved port " + portNumber + " from CEC child TvInputInfo: " + name);
+                    return name;
+                }
             }
         }
 
@@ -273,21 +276,37 @@ final class HdmiDeviceResolver {
                 TvInputInfo parent = tim.getTvInputInfo(activeHdmiId);
                 if (parent != null) {
                     String name = extractFromTvInputInfo(context, parent, tvModel, false);
-                    if (name != null) return name;
+                    if (name != null) {
+                        Log.i(TAG, "Resolved port " + portNumber + " from parent TvInputInfo: " + name);
+                        return name;
+                    }
                 }
             } catch (Throwable ignored) {}
         }
 
         // Layer 3: HdmiControlManager reflection (connected devices / TvClient device list)
         String cecName = resolveFromHdmiControlManager(context, portNumber, tvModel);
-        if (cecName != null) return cecName;
+        if (cecName != null) {
+            Log.i(TAG, "Resolved port " + portNumber + " from HdmiControlManager: " + cecName);
+            return cecName;
+        }
 
         // Layer 4: AudioManager HDMI input devices (when an audio device exposes product name)
         String audioName = resolveFromAudioManager(context, tvModel);
-        if (audioName != null) return audioName;
+        if (audioName != null) {
+            Log.i(TAG, "Resolved port " + portNumber + " from AudioManager: " + audioName);
+            return audioName;
+        }
 
         // Layer 5: Best-effort read-only sysfs nodes
-        return resolveFromSysfs(tvModel);
+        String sysfsName = resolveFromSysfs(tvModel);
+        if (sysfsName != null) {
+            Log.i(TAG, "Resolved port " + portNumber + " from sysfs: " + sysfsName);
+            return sysfsName;
+        }
+
+        Log.i(TAG, "No verifiable HDMI device name for port " + portNumber + "; using generic label");
+        return null;
     }
 
     private static String extractFromTvInputInfo(Context context, TvInputInfo info, String tvModel, boolean customFirst) {
@@ -412,8 +431,25 @@ final class HdmiDeviceResolver {
         return false;
     }
 
+    private static boolean isCecOrMhlDevice(Object dev) {
+        boolean hasTypeMethod = false;
+        try {
+            Method mCec = dev.getClass().getMethod("isCecDevice");
+            hasTypeMethod = true;
+            Object res = mCec.invoke(dev);
+            if (Boolean.TRUE.equals(res)) return true;
+        } catch (Throwable ignored) {}
+        try {
+            Method mMhl = dev.getClass().getMethod("isMhlDevice");
+            hasTypeMethod = true;
+            Object res = mMhl.invoke(dev);
+            if (Boolean.TRUE.equals(res)) return true;
+        } catch (Throwable ignored) {}
+        return !hasTypeMethod;
+    }
+
     private static String extractFromCecDeviceObject(Object dev, String tvModel) {
-        if (dev == null) return null;
+        if (dev == null || !isCecOrMhlDevice(dev)) return null;
         try {
             Method mName = dev.getClass().getMethod("getDisplayName");
             Object val = mName.invoke(dev);

@@ -28,6 +28,7 @@ public class HdmiDeviceResolverTest {
     public void formatDeviceNameNormalizesConsolesAndPc() {
         assertEquals("Nintendo Switch", HdmiDeviceResolver.formatDeviceName("NintendoSwitch", "Smart TV Pro"));
         assertEquals("Nintendo Switch", HdmiDeviceResolver.formatDeviceName("HDMI 1 (Nintendo Switch)", "Smart TV Pro"));
+        assertEquals("Switch", HdmiDeviceResolver.formatDeviceName("Switch", "Smart TV Pro"));
         assertEquals("PlayStation 5", HdmiDeviceResolver.formatDeviceName("PS5", "Smart TV Pro"));
         assertEquals("PlayStation 5", HdmiDeviceResolver.formatDeviceName("PlayStation 5 - HDMI 2", "Smart TV Pro"));
         assertEquals("PlayStation 4", HdmiDeviceResolver.formatDeviceName("PlayStation4", "Smart TV Pro"));

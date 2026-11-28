@@ -772,6 +772,7 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
             activeHdmiPortLabel = "HDMI " + portNumber;
             activeHdmiLabel = HdmiDeviceResolver.GENERIC_HDMI_LABEL;
             cachedBadgeText = HdmiDeviceResolver.formatBadgeText(null, portNumber);
+            android.util.Log.i("WiiMenuActivity", "HDMI active: " + activeHdmiId + " badge=" + cachedBadgeText);
 
             WiiMenuView.Channel hdmiCh = getOrCreateHdmiChannel(activeHdmiId, activeHdmiLabel, activeHdmiPortLabel);
             if (menu != null) {
@@ -1057,7 +1058,7 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
             t = Math.round(detailHdmiRect.top);
             w = Math.max(16, Math.round(detailHdmiRect.width()));
             h = Math.max(16, Math.round(detailHdmiRect.height()));
-            cornerR = Math.max(4f, channelOverlay.getHdmiCornerRadius(fallbackW));
+            cornerR = Math.max(0f, channelOverlay.getHdmiCornerRadius(fallbackW));
             tvViewContainer.setScaleX(1.0f);
             tvViewContainer.setScaleY(1.0f);
             tvViewContainer.setAlpha(1.0f);
@@ -1097,13 +1098,18 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
             tvViewContainer.setLayoutParams(lp);
             lastTvOutlineRadius = cornerR;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                tvViewContainer.setOutlineProvider(new ViewOutlineProvider() {
-                    @Override
-                    public void getOutline(View view, Outline outline) {
-                        outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), cornerR);
-                    }
-                });
-                tvViewContainer.setClipToOutline(true);
+                if (cornerR > 0.5f) {
+                    tvViewContainer.setOutlineProvider(new ViewOutlineProvider() {
+                        @Override
+                        public void getOutline(View view, Outline outline) {
+                            outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), cornerR);
+                        }
+                    });
+                    tvViewContainer.setClipToOutline(true);
+                } else {
+                    tvViewContainer.setClipToOutline(false);
+                    tvViewContainer.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
+                }
             }
         }
 
