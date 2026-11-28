@@ -593,17 +593,63 @@ public class WiiMenuView extends View {
 
     // ---- state -----------------------------------------------------------------------------------
 
+    public void focusHdmiSlot() {
+        if (refPose) return;
+        stopThumbnailPlayback(false);
+        freeHand = false;
+        arrowUnder = 0;
+        page = 0;
+        focus = 0;
+        stillGen++;
+        scheduleHoverSound();
+        invalidate();
+        if (onHandInvalidate != null) onHandInvalidate.run();
+    }
+
+    public void cancelHdmiDisappear() {
+        if (!hdmiDisappearing) return;
+        hdmiDisappearing = false;
+        onHdmiDisappearComplete = null;
+        hdmiAppearScale = 1.0f;
+        hdmiAppearAlpha = 1.0f;
+        hdmiAppearGlow = 0f;
+        stillGen++;
+        invalidate();
+    }
+
+    public void updateHdmiChannel(Channel hdmiCh) {
+        if (hdmiCh == null || channels.isEmpty()) return;
+        if (channels.get(0).key.equals(hdmiCh.key)) {
+            channels.set(0, hdmiCh);
+            stillGen++;
+            invalidate();
+        }
+    }
+
     public void setHdmiChannel(Channel hdmiCh) {
+        setHdmiChannel(hdmiCh, true);
+    }
+
+    public void setHdmiChannel(Channel hdmiCh, boolean autoFocus) {
         if (hdmiCh == null) return;
         carrying = false;
         okHeld = false;
         removeCallbacks(okHeldLong);
         orderBefore = null;
+        hdmiDisappearing = false;
+        onHdmiDisappearComplete = null;
 
         if (!channels.isEmpty() && channels.get(0).key.startsWith("hdmi.")) {
+            boolean sourceChanged = !channels.get(0).key.equals(hdmiCh.key);
             channels.set(0, hdmiCh);
-            stillGen++;
-            invalidate();
+            if (sourceChanged) {
+                if (autoFocus) focusHdmiSlot();
+                sound(WiiSounds.SELECT);
+                startHdmiAppearAnimation();
+            } else {
+                stillGen++;
+                invalidate();
+            }
             return;
         }
 
@@ -611,8 +657,12 @@ public class WiiMenuView extends View {
         pages = Math.max(MIN_PAGES, (channels.size() + SLOTS_PER_PAGE - 1) / SLOTS_PER_PAGE);
         int n = pages * SLOTS_PER_PAGE + EXTRA_BUTTONS;
         if (lift.length != n) lift = new float[n];
-        if (focus >= 0) focus++;
-        if (focus >= pages * SLOTS_PER_PAGE) focus = 0;
+        if (autoFocus) {
+            focusHdmiSlot();
+        } else {
+            if (focus >= 0) focus++;
+            if (focus >= pages * SLOTS_PER_PAGE) focus = 0;
+        }
 
         sound(WiiSounds.SELECT);
         startHdmiAppearAnimation();
@@ -628,8 +678,12 @@ public class WiiMenuView extends View {
             pages = Math.max(MIN_PAGES, (channels.size() + SLOTS_PER_PAGE - 1) / SLOTS_PER_PAGE);
             int n = pages * SLOTS_PER_PAGE + EXTRA_BUTTONS;
             if (lift.length != n) lift = new float[n];
-            if (focus > 0) focus--;
+            if (focus > 0) {
+                focus--;
+                page = focus / SLOTS_PER_PAGE;
+            }
             stillGen++;
+            scheduleHoverSound();
             invalidate();
             if (onComplete != null) onComplete.run();
             return;
@@ -641,8 +695,12 @@ public class WiiMenuView extends View {
                 pages = Math.max(MIN_PAGES, (channels.size() + SLOTS_PER_PAGE - 1) / SLOTS_PER_PAGE);
                 int n = pages * SLOTS_PER_PAGE + EXTRA_BUTTONS;
                 if (lift.length != n) lift = new float[n];
-                if (focus > 0) focus--;
+                if (focus > 0) {
+                    focus--;
+                    page = focus / SLOTS_PER_PAGE;
+                }
                 stillGen++;
+                scheduleHoverSound();
                 invalidate();
             }
             if (onComplete != null) onComplete.run();

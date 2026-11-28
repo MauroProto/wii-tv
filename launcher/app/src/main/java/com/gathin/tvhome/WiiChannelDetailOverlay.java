@@ -24,6 +24,8 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.text.TextPaint;
+import android.text.TextUtils;
 import android.util.LruCache;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -57,6 +59,7 @@ public class WiiChannelDetailOverlay extends FrameLayout {
     public interface Listener {
         void onStartApp(WiiMenuView.Channel channel);
         void onChannelClosed();
+        default void onOverlayStateChanged() {}
     }
 
     private static final int REF_W = 1920;
@@ -137,6 +140,16 @@ public class WiiChannelDetailOverlay extends FrameLayout {
     private List<File> videoFiles = new ArrayList<>();
     private String selectedVideoPath;
 
+    // Live HDMI stage state (shares the Activity's single TvView SurfaceView behind the overlay)
+    private String liveHdmiInputId;
+    private String liveHdmiDeviceName;
+    private String liveHdmiPortLabel;
+    private boolean liveHdmiVideoAvailable;
+    private final RectF hdmiStageRect = new RectF();
+    private final Path hdmiHolePath = new Path();
+    private final RectF hdmiPillRect = new RectF();
+    private final TextPaint hdmiPillTextPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+
     // Single entrance animation: plays once and remains completely static
     private float entranceScale = 1f;
     private float entranceAlpha = 1f;
@@ -165,6 +178,10 @@ public class WiiChannelDetailOverlay extends FrameLayout {
         }
         textPaint.setTypeface(boldTf);
         textPaint.setTextAlign(Paint.Align.CENTER);
+
+        hdmiPillTextPaint.setTypeface(boldTf);
+        hdmiPillTextPaint.setColor(Color.WHITE);
+        hdmiPillTextPaint.setTextAlign(Paint.Align.LEFT);
 
         glowPaint.setStyle(Paint.Style.STROKE);
         glowPaint.setColor(BLUE_GLOW);
@@ -212,6 +229,69 @@ public class WiiChannelDetailOverlay extends FrameLayout {
 
     public boolean isOpen() {
         return isOpen;
+    }
+
+    public boolean isHdmiChannel() {
+        return isOpen && currentChannel != null && currentChannel.key != null
+                && currentChannel.key.startsWith("hdmi.");
+    }
+
+    public boolean isShowingLiveHdmi(String activeInputId) {
+        return isOpen && currentState == STATE_CHANNEL && !isGeneratingThumbnail
+                && currentChannel != null && activeInputId != null
+                && ("hdmi." + activeInputId).equals(currentChannel.key)
+                && videoTextureView.getVisibility() != View.VISIBLE;
+    }
+
+    public void setHdmiLiveState(String inputId, String deviceName, String portLabel, boolean videoAvailable) {
+        this.liveHdmiInputId = inputId;
+        this.liveHdmiDeviceName = deviceName;
+        this.liveHdmiPortLabel = portLabel;
+        this.liveHdmiVideoAvailable = videoAvailable;
+        if (isOpen && isHdmiChannel()) {
+            invalidate();
+        }
+    }
+
+    public void setHdmiVideoAvailable(boolean available) {
+        this.liveHdmiVideoAvailable = available;
+        if (isOpen && isHdmiChannel()) {
+            invalidate();
+        }
+    }
+
+    public void updateHdmiChannelInfo(WiiMenuView.Channel channel, String deviceName, String portLabel) {
+        this.liveHdmiDeviceName = deviceName;
+        this.liveHdmiPortLabel = portLabel;
+        if (isOpen && currentChannel != null && channel != null && currentChannel.key.equals(channel.key)) {
+            this.currentChannel = channel;
+            if (channel.banner != null) {
+                this.cachedChannelDrawable = channel.banner;
+                this.cachedIsBanner = true;
+            }
+            invalidate();
+        }
+    }
+
+    public void getHdmiStageRect(int fallbackW, int fallbackH, RectF out) {
+        int w = getWidth() > 0 ? getWidth() : fallbackW;
+        int h = getHeight() > 0 ? getHeight() : fallbackH;
+        if (w <= 0) w = REF_W;
+        if (h <= 0) h = REF_H;
+        float s = w / (float) REF_W;
+        float stageBottom = (REF_H - 290f) * s;
+        float availH = Math.max(100f, stageBottom - 46f * s);
+        float availW = Math.max(160f, w - 580f * s);
+        float targetH = Math.min(availH, availW * 9f / 16f);
+        float targetW = targetH * 16f / 9f;
+        float left = (w - targetW) / 2f;
+        float top = (stageBottom - targetH) / 2f;
+        out.set(left, top, left + targetW, top + targetH);
+    }
+
+    public float getHdmiCornerRadius(int fallbackW) {
+        int w = getWidth() > 0 ? getWidth() : (fallbackW > 0 ? fallbackW : REF_W);
+        return 22f * (w / (float) REF_W);
     }
 
     public void setDarkMode(boolean darkMode) {
@@ -274,6 +354,9 @@ public class WiiChannelDetailOverlay extends FrameLayout {
         if (currentVideoWidth > 0 && currentVideoHeight > 0) {
             adjustVideoWindowSize(currentVideoWidth, currentVideoHeight);
         }
+        if (isOpen && listener != null) {
+            listener.onOverlayStateChanged();
+        }
     }
 
     @Override
@@ -317,6 +400,9 @@ public class WiiChannelDetailOverlay extends FrameLayout {
         isLaunchingApp = false;
         setVisibility(View.VISIBLE);
         refreshMedia();
+        if (listener != null) {
+            listener.onOverlayStateChanged();
+        }
 
         // 1. Zoom-in animation (bottom console drawer slides up)
         if (zoomAnimator != null) zoomAnimator.cancel();
@@ -930,6 +1016,9 @@ public class WiiChannelDetailOverlay extends FrameLayout {
             }
         }
         updateHandTarget();
+        if (listener != null) {
+            listener.onOverlayStateChanged();
+        }
         invalidate();
     }
 
@@ -1191,6 +1280,43 @@ public class WiiChannelDetailOverlay extends FrameLayout {
         int h = getHeight();
         if (w <= 0 || h <= 0) return;
 
+        boolean liveHdmiMode = isShowingLiveHdmi(liveHdmiInputId);
+        if (liveHdmiMode) {
+            getHdmiStageRect(w, h, hdmiStageRect);
+            float cornerR = getHdmiCornerRadius(w);
+            hdmiHolePath.reset();
+            hdmiHolePath.addRoundRect(hdmiStageRect, cornerR, cornerR, Path.Direction.CW);
+
+            if (liveHdmiVideoAvailable) {
+                // Paint stage background ONLY outside the rounded video window so TvView's SurfaceView
+                // (at z = -2 behind the window) punches cleanly through the detail stage.
+                int save = canvas.save();
+                canvas.clipOutPath(hdmiHolePath);
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(getStageBgColor());
+                canvas.drawRect(0, 0, w, h, paint);
+                canvas.restoreToCount(save);
+
+                float vis = Math.min(entranceAlpha, zoomProgress);
+                if (vis < 0.99f) {
+                    int fadeSave = canvas.save();
+                    canvas.clipPath(hdmiHolePath);
+                    paint.setStyle(Paint.Style.FILL);
+                    int bg = getStageBgColor();
+                    int a = Math.round(255 * (1f - Math.max(0f, vis)));
+                    paint.setColor((a << 24) | (bg & 0x00FFFFFF));
+                    canvas.drawRect(hdmiStageRect, paint);
+                    canvas.restoreToCount(fadeSave);
+                }
+            } else {
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(getStageBgColor());
+                canvas.drawRect(0, 0, w, h, paint);
+                drawLiveHdmiFallbackBanner(canvas);
+            }
+            return;
+        }
+
         // 1. Stage Background: adapts to Dark or Light theme
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(getStageBgColor());
@@ -1209,6 +1335,21 @@ public class WiiChannelDetailOverlay extends FrameLayout {
         }
     }
 
+    private void drawLiveHdmiFallbackBanner(Canvas canvas) {
+        if (cachedChannelDrawable == null) return;
+        int save = canvas.save();
+        canvas.clipPath(hdmiHolePath);
+        canvas.scale(entranceScale, entranceScale, hdmiStageRect.centerX(), hdmiStageRect.centerY());
+        cachedChannelDrawable.setBounds(
+                Math.round(hdmiStageRect.left),
+                Math.round(hdmiStageRect.top),
+                Math.round(hdmiStageRect.right),
+                Math.round(hdmiStageRect.bottom));
+        cachedChannelDrawable.setAlpha(Math.round(255 * entranceAlpha));
+        cachedChannelDrawable.draw(canvas);
+        canvas.restoreToCount(save);
+    }
+
     // --- DRAWING: CONTROLS, BOTTOM DRAWER & HAND IN dispatchDraw (ON TOP OF TextureView) ---
 
     @Override
@@ -1220,8 +1361,11 @@ public class WiiChannelDetailOverlay extends FrameLayout {
         int h = getHeight();
         if (w <= 0 || h <= 0) return;
 
-        // If custom video is playing, overlay arrows and Nintendo badge on top of video
-        if (currentState == STATE_CHANNEL && videoTextureView.getVisibility() == View.VISIBLE) {
+        // If custom video or live HDMI is active, overlay decorations on top of stage
+        if (isShowingLiveHdmi(liveHdmiInputId)) {
+            drawLiveHdmiStageOverlay(canvas, w, h);
+            drawChannelStageDecorations(canvas, w, h);
+        } else if (currentState == STATE_CHANNEL && videoTextureView.getVisibility() == View.VISIBLE) {
             drawChannelStageDecorations(canvas, w, h);
         }
 
@@ -1361,6 +1505,73 @@ public class WiiChannelDetailOverlay extends FrameLayout {
         }
 
         canvas.restoreToCount(save);
+    }
+
+    /**
+     * Draws Wii bezel frame, subtle cyan glow, and live source pill around the live HDMI window.
+     */
+    private void drawLiveHdmiStageOverlay(Canvas canvas, int w, int h) {
+        getHdmiStageRect(w, h, hdmiStageRect);
+        float cornerR = getHdmiCornerRadius(w);
+        float alpha = Math.max(0f, Math.min(1f, zoomProgress));
+        int alphaInt = Math.round(255 * alpha);
+        if (alphaInt <= 0) return;
+
+        // Subtle outer glow + Wii frame border around the live video window
+        glowPaint.setStrokeWidth(10f * scale);
+        glowPaint.setAlpha(Math.round(55 * alpha));
+        canvas.drawRoundRect(hdmiStageRect, cornerR, cornerR, glowPaint);
+
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(3.2f * scale);
+        paint.setColor(Color.argb(Math.round(215 * alpha), 62, 188, 248));
+        canvas.drawRoundRect(hdmiStageRect, cornerR, cornerR, paint);
+
+        // Frosted-glass live badge in top-left of the HDMI stage window
+        String devName = HdmiDeviceResolver.formatDisplayName(liveHdmiDeviceName);
+        String badge = (liveHdmiPortLabel != null && !liveHdmiPortLabel.isEmpty())
+                ? ("EN VIVO \u00B7 " + devName + " \u00B7 " + liveHdmiPortLabel)
+                : ("EN VIVO \u00B7 " + devName);
+
+        float textSp = 20f * scale;
+        hdmiPillTextPaint.setTextSize(textSp);
+        float padH = 16f * scale;
+        float dotR = 5.5f * scale;
+        float gap = 10f * scale;
+        float maxPillW = Math.max(120f * scale, hdmiStageRect.width() - 36f * scale);
+        float maxTextW = Math.max(40f * scale, maxPillW - (padH * 2f + dotR * 2f + gap));
+        CharSequence ellipsized = TextUtils.ellipsize(badge, hdmiPillTextPaint, maxTextW, TextUtils.TruncateAt.END);
+        float textW = hdmiPillTextPaint.measureText(ellipsized, 0, ellipsized.length());
+
+        float pillH = 40f * scale;
+        float pillW = padH + dotR * 2f + gap + textW + padH;
+        float pillL = hdmiStageRect.left + 18f * scale;
+        float pillT = hdmiStageRect.top + 18f * scale;
+        hdmiPillRect.set(pillL, pillT, pillL + pillW, pillT + pillH);
+        float pillR = pillH / 2f;
+
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(Color.argb(Math.round(alphaInt * 0.82f), 16, 22, 32));
+        canvas.drawRoundRect(hdmiPillRect, pillR, pillR, paint);
+
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(1.8f * scale);
+        paint.setColor(Color.argb(Math.round(alphaInt * 0.78f), 0, 210, 255));
+        canvas.drawRoundRect(hdmiPillRect, pillR, pillR, paint);
+
+        float dotX = pillL + padH + dotR;
+        float dotY = pillT + pillH / 2f;
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(Color.argb(Math.round(alphaInt * 0.40f), 0, 230, 150));
+        canvas.drawCircle(dotX, dotY, dotR + 3f * scale, paint);
+        paint.setColor(Color.argb(alphaInt, 0, 255, 170));
+        canvas.drawCircle(dotX, dotY, dotR, paint);
+
+        hdmiPillTextPaint.setColor(Color.argb(alphaInt, 255, 255, 255));
+        Paint.FontMetrics fm = hdmiPillTextPaint.getFontMetrics();
+        float textX = dotX + dotR + gap;
+        float textY = pillT + pillH / 2f - (fm.ascent + fm.descent) / 2f;
+        canvas.drawText(ellipsized, 0, ellipsized.length(), textX, textY, hdmiPillTextPaint);
     }
 
     /**

@@ -32,6 +32,8 @@ import android.provider.Settings;
 import android.provider.MediaStore;
 import android.database.Cursor;
 import android.text.TextPaint;
+import android.text.TextUtils;
+import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -47,6 +49,7 @@ import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -54,6 +57,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -97,20 +102,42 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
     /** The hand goes back where it was on the first resume, unless the menu starts as at power-on. */
     private boolean handPending;
 
-    // HDMI Detection and Miniature Live Preview
+    // HDMI Detection and Live Preview (grid miniature + detail overlay)
     private TvInputManager tvInputManager;
     private String activeHdmiId;
     private String activeHdmiLabel;
+    private String activeHdmiPortLabel;
     private String tunedHdmiId;
     private TvView hdmiTvView;
     private FrameLayout tvViewContainer;
     private boolean videoAvailable;
     private final RectF slot0Rect = new RectF();
+    private final RectF detailHdmiRect = new RectF();
+    private float lastTvOutlineRadius = -1f;
     private View handOverlay;
     private final List<WiiMenuView.Channel> baseChannels = new ArrayList<>();
     private HdmiBanner hdmiBanner;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService hdmiExecutor = Executors.newSingleThreadExecutor();
+    private int hdmiResolveToken = 0;
+    private int hdmiSessionGen = 0;
+    private int hdmiTuneRetries = 0;
+    private boolean hotplugListenerRegistered = false;
+    private final Set<String> lastConnectedHdmiIds = new HashSet<>();
+    private String pendingNewlyConnectedHdmiId;
     private final Runnable hdmiStateRunnable = this::doUpdateHdmiState;
+    private final Runnable hdmiDisconnectRunnable = this::confirmHdmiDisconnect;
+    private final Runnable hdmiNameRetryRunnable = () -> resolveActiveHdmiDeviceNameAsync(false);
+    private final Runnable hdmiRetryTuneRunnable = () -> {
+        if (resumed && activeHdmiId != null && isHdmiPreviewNeededOnScreen()) {
+            ensureHdmiTuned(true);
+        }
+    };
+    private final Runnable hdmiIdleReleaseRunnable = () -> {
+        if (resumed && !isHdmiPreviewNeededOnScreen()) {
+            releaseHdmiPreview();
+        }
+    };
 
     // HDMI Badge drawing
     private String activeHdmiDevice;
@@ -124,6 +151,14 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
     private final TvInputManager.TvInputCallback tvInputCallback = new TvInputManager.TvInputCallback() {
         @Override
         public void onInputStateChanged(String inputId, int state) {
+            if (state == TvInputManager.INPUT_STATE_CONNECTED && inputId != null && tvInputManager != null) {
+                try {
+                    TvInputInfo info = tvInputManager.getTvInputInfo(inputId);
+                    if (info != null && info.getType() == TvInputInfo.TYPE_HDMI) {
+                        pendingNewlyConnectedHdmiId = info.getParentId() != null ? info.getParentId() : info.getId();
+                    }
+                } catch (Throwable ignored) {}
+            }
             updateHdmiState();
         }
         @Override
@@ -175,31 +210,52 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
             String input = intent.getStringExtra("input_id");
             if ("disconnect".equalsIgnoreCase(input) || "none".equalsIgnoreCase(input)) {
                 if (activeHdmiId != null && menu != null) {
+                    mainHandler.removeCallbacks(hdmiDisconnectRunnable);
+                    mainHandler.removeCallbacks(hdmiNameRetryRunnable);
+                    mainHandler.removeCallbacks(hdmiRetryTuneRunnable);
+                    mainHandler.removeCallbacks(hdmiIdleReleaseRunnable);
+                    final int gen = ++hdmiSessionGen;
+                    hdmiResolveToken++;
+                    releaseHdmiPreview();
+                    if (channelOverlay != null && channelOverlay.isOpen() && channelOverlay.isHdmiChannel()) {
+                        channelOverlay.closeImmediately();
+                    }
                     menu.removeHdmiChannel(() -> {
-                        activeHdmiId = null;
-                        activeHdmiLabel = null;
-                        tunedHdmiId = null;
-                        videoAvailable = false;
-                        if (hdmiTvView != null) {
-                            try { hdmiTvView.reset(); } catch (Throwable ignored) {}
-                        }
-                        if (tvViewContainer != null) tvViewContainer.setTranslationX(-4000f);
-                        updateHdmiBadgeText();
-                        menu.invalidate();
-                        if (handOverlay != null) handOverlay.postInvalidate();
+                        if (gen != hdmiSessionGen) return;
+                        clearActiveHdmiState();
                     });
                 }
                 return;
             } else {
-                activeHdmiId = (input != null && !input.isEmpty()) ? input : "com.tcl.tvinput/.TvPassThroughService/HW15";
-                String lbl = intent.getStringExtra("label");
-                activeHdmiLabel = (lbl != null && !lbl.isEmpty()) ? lbl : "HDMI 1";
-                WiiMenuView.Channel hdmiCh = getOrCreateHdmiChannel(activeHdmiId, activeHdmiLabel);
-                if (menu != null) {
-                    menu.setHdmiChannel(hdmiCh);
+                mainHandler.removeCallbacks(hdmiDisconnectRunnable);
+                mainHandler.removeCallbacks(hdmiNameRetryRunnable);
+                mainHandler.removeCallbacks(hdmiRetryTuneRunnable);
+                mainHandler.removeCallbacks(hdmiIdleReleaseRunnable);
+                if (menu != null && menu.isHdmiDisappearing()) {
+                    menu.cancelHdmiDisappear();
                 }
-                tuneHdmiPreview();
-                updateHdmiBadgeText();
+                hdmiSessionGen++;
+                hdmiResolveToken++;
+                hdmiTuneRetries = 0;
+                String newId = (input != null && !input.isEmpty()) ? input : "com.tcl.tvinput/.TvPassThroughService/HW15";
+                boolean switched = activeHdmiId != null && !Objects.equals(newId, activeHdmiId);
+                activeHdmiId = newId;
+                int portNumber = HdmiDeviceResolver.parsePortNumber(activeHdmiId);
+                activeHdmiPortLabel = "HDMI " + portNumber;
+                String lbl = intent.getStringExtra("label");
+                String formatted = HdmiDeviceResolver.formatDeviceName(lbl, Build.MODEL);
+                activeHdmiDevice = formatted;
+                activeHdmiLabel = HdmiDeviceResolver.formatDisplayName(formatted);
+                cachedBadgeText = HdmiDeviceResolver.formatBadgeText(formatted, portNumber);
+                WiiMenuView.Channel hdmiCh = getOrCreateHdmiChannel(activeHdmiId, activeHdmiLabel, activeHdmiPortLabel);
+                if (menu != null) {
+                    menu.setHdmiChannel(hdmiCh, true);
+                }
+                if (channelOverlay != null) {
+                    channelOverlay.setHdmiLiveState(activeHdmiId, activeHdmiLabel, activeHdmiPortLabel, videoAvailable);
+                }
+                syncHdmiTvViewLayout();
+                ensureHdmiTuned(switched);
                 if (handOverlay != null) handOverlay.postInvalidate();
                 if (menu != null) menu.invalidate();
             }
@@ -223,6 +279,14 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
         menu.setSettingsLabel(getString(R.string.wii_settings_label));
         menu.setMusicMuted(getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("music_muted", false));
 
+        // Remove legacy hardcoded port-device cache keys so real device names are always resolved fresh.
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .remove("hdmi_port_1_device")
+                .remove("hdmi_port_2_device")
+                .remove("hdmi_port_3_device")
+                .remove("hdmi_port_4_device")
+                .apply();
+
         // Root container with menu and miniature TvView
         FrameLayout root = new FrameLayout(this);
         root.addView(menu, new FrameLayout.LayoutParams(
@@ -244,24 +308,55 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
             hdmiTvView.setCallback(new TvView.TvInputCallback() {
                 @Override
                 public void onVideoAvailable(String inputId) {
+                    if (!Objects.equals(inputId, activeHdmiId)) return;
                     videoAvailable = true;
+                    hdmiTuneRetries = 0;
+                    mainHandler.removeCallbacks(hdmiRetryTuneRunnable);
                     if (hdmiTvView != null) {
                         try {
                             hdmiTvView.setStreamVolume(0f);
                         } catch (Throwable ignored) {}
                     }
-                    menu.invalidate();
+                    if (channelOverlay != null) {
+                        channelOverlay.setHdmiVideoAvailable(true);
+                    }
+                    if (menu != null) menu.invalidate();
                 }
                 @Override
                 public void onVideoUnavailable(String inputId, int reason) {
+                    if (!Objects.equals(inputId, activeHdmiId)) return;
                     videoAvailable = false;
-                    menu.invalidate();
+                    if (channelOverlay != null) {
+                        channelOverlay.setHdmiVideoAvailable(false);
+                    }
+                    if (menu != null) menu.invalidate();
+                }
+                @Override
+                public void onConnectionFailed(String inputId) {
+                    if (!Objects.equals(inputId, activeHdmiId)) return;
+                    tunedHdmiId = null;
+                    videoAvailable = false;
+                    if (channelOverlay != null) {
+                        channelOverlay.setHdmiVideoAvailable(false);
+                    }
+                    scheduleHdmiTuneRetry();
+                }
+                @Override
+                public void onDisconnected(String inputId) {
+                    if (!Objects.equals(inputId, activeHdmiId)) return;
+                    tunedHdmiId = null;
+                    videoAvailable = false;
+                    if (channelOverlay != null) {
+                        channelOverlay.setHdmiVideoAvailable(false);
+                    }
+                    scheduleHdmiTuneRetry();
                 }
             });
             tvViewContainer.addView(hdmiTvView, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             // Give an initial valid non-zero size so the SurfaceView creates its Surface immediately
             FrameLayout.LayoutParams initLp = new FrameLayout.LayoutParams(372, 196);
+            initLp.gravity = Gravity.TOP | Gravity.LEFT;
             initLp.leftMargin = 167;
             initLp.topMargin = 98;
             root.addView(tvViewContainer, initLp);
@@ -275,10 +370,8 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
         channelOverlay = new WiiChannelDetailOverlay(this, new WiiChannelDetailOverlay.Listener() {
             @Override
             public void onStartApp(WiiMenuView.Channel channel) {
-                if (channel.key.startsWith("hdmi.") && hdmiTvView != null) {
-                    try {
-                        hdmiTvView.setStreamVolume(1.0f);
-                    } catch (Throwable ignored) {}
+                if (channel.key.startsWith("hdmi.")) {
+                    releaseHdmiPreviewForLaunch();
                 }
                 // Do not hide channelOverlay here; keep it visible so transition is direct from channel UI to app
                 open(channel.intent, false);
@@ -287,6 +380,7 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
             @Override
             public void onChannelClosed() {
                 playMenuMusic(false);
+                syncHdmiTvViewLayout();
                 if (menu != null) {
                     menu.refreshChannelArt();
                     menu.requestFocus();
@@ -295,6 +389,11 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
                 if (handOverlay != null) {
                     handOverlay.invalidate();
                 }
+            }
+
+            @Override
+            public void onOverlayStateChanged() {
+                syncHdmiTvViewLayout();
             }
         }, sounds);
         channelOverlay.setDarkMode(menu.isDarkMode());
@@ -320,58 +419,12 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
         menu.setExternalHand(true);
         menu.setOnHandInvalidate(handOverlay::invalidate);
 
-        // Keep tvViewContainer synchronized with slot 0 in the Wii grid
+        // Keep tvViewContainer synchronized with either the detail stage or slot 0 in the Wii grid
         menu.setFrameCallback((scale, pagePos, introShowing, menuOpen) -> {
             if (handOverlay != null) {
                 handOverlay.invalidate();
             }
-            if (tvViewContainer == null || hdmiTvView == null) return;
-
-            menu.getSlotRect(0, slot0Rect);
-            int inset = Math.max(2, Math.round(4f * scale));
-            int l = Math.round(slot0Rect.left) + inset;
-            int t = Math.round(slot0Rect.top) + inset;
-            int w = Math.max(16, Math.round(slot0Rect.width()) - 2 * inset);
-            int h = Math.max(16, Math.round(slot0Rect.height()) - 2 * inset);
-
-            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) tvViewContainer.getLayoutParams();
-            if (lp.leftMargin != l || lp.topMargin != t || lp.width != w || lp.height != h) {
-                lp.leftMargin = l;
-                lp.topMargin = t;
-                lp.width = w;
-                lp.height = h;
-                tvViewContainer.setLayoutParams(lp);
-                final float r = Math.max(4f, 21f * scale);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                    tvViewContainer.setOutlineProvider(new ViewOutlineProvider() {
-                        @Override
-                        public void getOutline(View view, Outline outline) {
-                            outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), r);
-                        }
-                    });
-                    tvViewContainer.setClipToOutline(true);
-                }
-            }
-
-            tvViewContainer.setPivotX(w / 2f);
-            tvViewContainer.setPivotY(h / 2f);
-            if (menu.isHdmiAppearing() || menu.isHdmiDisappearing()) {
-                float sc = menu.getHdmiAppearScale();
-                float al = menu.getHdmiAppearAlpha();
-                tvViewContainer.setScaleX(sc);
-                tvViewContainer.setScaleY(sc);
-                tvViewContainer.setAlpha(al);
-            } else {
-                tvViewContainer.setScaleX(1.0f);
-                tvViewContainer.setScaleY(1.0f);
-                tvViewContainer.setAlpha(1.0f);
-            }
-
-            boolean showOnScreen = activeHdmiId != null && pagePos <= 0.05f && !introShowing && !menuOpen && (channelOverlay == null || !channelOverlay.isOpen());
-            float targetTx = showOnScreen ? 0f : -4000f;
-            if (tvViewContainer.getTranslationX() != targetTx) {
-                tvViewContainer.setTranslationX(targetTx);
-            }
+            syncHdmiTvViewLayout();
         });
 
         setContentView(root);
@@ -439,48 +492,56 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
     private Object hdmiHotplugListener;
 
     private void setUpHdmiHotplugListener() {
+        portHotplugMap.clear();
+        hotplugListenerRegistered = false;
         try {
             Object hdmiControl = getSystemService("hdmi_control");
-            if (hdmiControl != null) {
-                try {
-                    Method mPorts = hdmiControl.getClass().getMethod("getPortInfo");
-                    List<?> portInfos = (List<?>) mPorts.invoke(hdmiControl);
-                    if (portInfos != null) {
-                        for (Object pi : portInfos) {
-                            try {
-                                Method mId = pi.getClass().getMethod("getId");
-                                int id = (Integer) mId.invoke(pi);
-                                Method mConn = pi.getClass().getMethod("isConnected");
-                                boolean conn = (Boolean) mConn.invoke(pi);
-                                portHotplugMap.put(id, conn);
-                            } catch (Throwable ignored) {}
-                        }
-                    }
-                } catch (Throwable ignored) {}
+            if (hdmiControl == null) return;
 
-                Class<?> listenerClass = Class.forName("android.hardware.hdmi.HdmiControlManager$HotplugEventListener");
-                hdmiHotplugListener = Proxy.newProxyInstance(
-                        getClassLoader(),
-                        new Class<?>[]{listenerClass},
-                        (proxy, method, args) -> {
-                            if ("onReceived".equals(method.getName()) && args != null && args.length > 0) {
-                                Object event = args[0];
-                                try {
-                                    Method mPort = event.getClass().getMethod("getPort");
-                                    Method mConn = event.getClass().getMethod("isConnected");
-                                    int port = (Integer) mPort.invoke(event);
-                                    boolean connected = (Boolean) mConn.invoke(event);
-                                    portHotplugMap.put(port, connected);
-                                } catch (Throwable ignored) {}
-                                runOnUiThread(WiiMenuActivity.this::updateHdmiState);
-                            }
-                            return null;
+            Class<?> listenerClass = Class.forName("android.hardware.hdmi.HdmiControlManager$HotplugEventListener");
+            Object listener = Proxy.newProxyInstance(
+                    getClassLoader(),
+                    new Class<?>[]{listenerClass},
+                    (proxy, method, args) -> {
+                        if ("onReceived".equals(method.getName()) && args != null && args.length > 0) {
+                            Object event = args[0];
+                            try {
+                                Method mPort = event.getClass().getMethod("getPort");
+                                Method mConn = event.getClass().getMethod("isConnected");
+                                int port = (Integer) mPort.invoke(event);
+                                boolean connected = (Boolean) mConn.invoke(event);
+                                portHotplugMap.put(port, connected);
+                            } catch (Throwable ignored) {}
+                            runOnUiThread(WiiMenuActivity.this::updateHdmiState);
                         }
-                );
-                Method addListener = hdmiControl.getClass().getMethod("addHotplugEventListener", listenerClass);
-                addListener.invoke(hdmiControl, hdmiHotplugListener);
-            }
-        } catch (Throwable ignored) {}
+                        return null;
+                    }
+            );
+            Method addListener = hdmiControl.getClass().getMethod("addHotplugEventListener", listenerClass);
+            addListener.invoke(hdmiControl, listener);
+            hdmiHotplugListener = listener;
+            hotplugListenerRegistered = true;
+
+            try {
+                Method mPorts = hdmiControl.getClass().getMethod("getPortInfo");
+                List<?> portInfos = (List<?>) mPorts.invoke(hdmiControl);
+                if (portInfos != null) {
+                    for (Object pi : portInfos) {
+                        try {
+                            Method mId = pi.getClass().getMethod("getId");
+                            int id = (Integer) mId.invoke(pi);
+                            Method mConn = pi.getClass().getMethod("isConnected");
+                            boolean conn = (Boolean) mConn.invoke(pi);
+                            portHotplugMap.put(id, conn);
+                        } catch (Throwable ignored) {}
+                    }
+                }
+            } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+            hdmiHotplugListener = null;
+            hotplugListenerRegistered = false;
+            portHotplugMap.clear();
+        }
     }
 
     private void tearDownHdmiHotplugListener() {
@@ -495,27 +556,41 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
                 hdmiHotplugListener = null;
             }
         } catch (Throwable ignored) {}
+        hotplugListenerRegistered = false;
+        portHotplugMap.clear();
     }
 
     private boolean isHdmiInputConnected(TvInputInfo info, List<TvInputInfo> allInputs) {
         if (info == null) return false;
         String inputId = info.getId();
-        int portNumber = getPortNumber(inputId);
+        int portNumber = HdmiDeviceResolver.parsePortNumber(inputId);
 
+        int state = -1;
         // 1. TvInputManager state: INPUT_STATE_CONNECTED (0) indicates an active connected input.
         try {
-            if (tvInputManager != null && tvInputManager.getInputState(inputId) == TvInputManager.INPUT_STATE_CONNECTED) {
-                return true;
-            }
-        } catch (Throwable ignored) {}
-
-        // 2. CEC child input registered under this parent port
-        if (allInputs != null) {
-            for (TvInputInfo other : allInputs) {
-                if (inputId.equals(other.getParentId())) {
+            if (tvInputManager != null) {
+                state = tvInputManager.getInputState(inputId);
+                if (state == TvInputManager.INPUT_STATE_CONNECTED) {
                     return true;
                 }
             }
+        } catch (Throwable ignored) {}
+
+        // 2. CEC child input registered under this parent port (must itself be connected)
+        if (allInputs != null && tvInputManager != null) {
+            for (TvInputInfo other : allInputs) {
+                if (inputId.equals(other.getParentId())) {
+                    try {
+                        if (tvInputManager.getInputState(other.getId()) == TvInputManager.INPUT_STATE_CONNECTED) {
+                            return true;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
+        }
+
+        if (state == TvInputManager.INPUT_STATE_DISCONNECTED) {
+            return false;
         }
 
         // 3. CEC device present in HdmiTvClient device list for this port
@@ -523,16 +598,18 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
             return true;
         }
 
-        // 4. Hotplug port check via reflection if supported
+        // 4. Live hotplug port check via reflection if supported
         Boolean isConn = checkHdmiPortConnected(portNumber);
         if (Boolean.TRUE.equals(isConn)) {
             return true;
         }
 
-        // 5. Hotplug listener event status
-        Boolean hotplug = portHotplugMap.get(portNumber);
-        if (Boolean.TRUE.equals(hotplug)) {
-            return true;
+        // 5. Hotplug listener event status (only trusted when listener registration succeeded)
+        if (hotplugListenerRegistered) {
+            Boolean hotplug = portHotplugMap.get(portNumber);
+            if (Boolean.TRUE.equals(hotplug)) {
+                return true;
+            }
         }
 
         return false;
@@ -627,6 +704,21 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
         mainHandler.postDelayed(hdmiStateRunnable, 60);
     }
 
+    private List<String> getConnectedRootHdmiIds(List<TvInputInfo> inputs) {
+        List<String> connected = new ArrayList<>();
+        if (inputs == null) return connected;
+        for (TvInputInfo info : inputs) {
+            if (info == null || !info.isPassthroughInput() || info.isHidden(this)) continue;
+            if (info.getType() != TvInputInfo.TYPE_HDMI) continue;
+            if (info.getParentId() != null) continue;
+            if (isHdmiInputConnected(info, inputs)) {
+                connected.add(info.getId());
+            }
+        }
+        Collections.sort(connected, Comparator.comparingInt(HdmiDeviceResolver::parsePortNumber));
+        return connected;
+    }
+
     private void doUpdateHdmiState() {
         if (tvInputManager == null || !resumed) return;
         List<TvInputInfo> inputs;
@@ -637,71 +729,128 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
         }
         if (inputs == null || inputs.isEmpty()) return;
 
-        String newActiveId = null;
-
-        // Priority 1: Check persist.sys.livetvLatestInput (TCL firmware active/latest input) if still connected
+        List<String> connectedIds = getConnectedRootHdmiIds(inputs);
         String latest = getSystemProperty("persist.sys.livetvLatestInput");
-        if (latest != null && !latest.isEmpty()) {
-            for (TvInputInfo info : inputs) {
-                if (info.getId().equals(latest) && isHdmiInputConnected(info, inputs)) {
-                    newActiveId = info.getId();
-                    break;
-                }
-            }
-        }
+        String preferredNew = pendingNewlyConnectedHdmiId;
+        pendingNewlyConnectedHdmiId = null;
 
-        // Priority 2: Any HDMI input that is connected
-        if (newActiveId == null) {
-            for (TvInputInfo info : inputs) {
-                if (!info.isPassthroughInput() || info.isHidden(this)) continue;
-                if (info.getType() != TvInputInfo.TYPE_HDMI) continue;
-                if (info.getParentId() != null) continue;
-                if (isHdmiInputConnected(info, inputs)) {
-                    newActiveId = info.getId();
-                    break;
-                }
-            }
-        }
+        String newActiveId = HdmiDeviceResolver.selectActiveHdmiId(
+                connectedIds, lastConnectedHdmiIds, activeHdmiId, latest, preferredNew);
+
+        lastConnectedHdmiIds.clear();
+        lastConnectedHdmiIds.addAll(connectedIds);
 
         if (newActiveId == null && activeHdmiId != null) {
-            if (menu != null && !menu.isHdmiDisappearing()) {
-                menu.removeHdmiChannel(() -> {
-                    activeHdmiId = null;
-                    activeHdmiLabel = null;
-                    tunedHdmiId = null;
-                    videoAvailable = false;
-                    if (hdmiTvView != null) {
-                        try { hdmiTvView.reset(); } catch (Throwable ignored) {}
-                    }
-                    if (tvViewContainer != null) tvViewContainer.setTranslationX(-4000f);
-                    updateHdmiBadgeText();
-                    menu.invalidate();
-                    if (handOverlay != null) handOverlay.postInvalidate();
-                });
-            }
+            mainHandler.removeCallbacks(hdmiDisconnectRunnable);
+            mainHandler.postDelayed(hdmiDisconnectRunnable, 300);
             return;
         }
 
-        if (newActiveId != null && !Objects.equals(newActiveId, activeHdmiId)) {
-            activeHdmiId = newActiveId;
-            int portNumber = getPortNumber(activeHdmiId);
-            String cached = getCachedDeviceName(portNumber);
-            String portStr = "HDMI " + portNumber;
-            activeHdmiLabel = (cached != null && !cached.isEmpty()) ? (cached + " - " + portStr) : portStr;
+        if (newActiveId != null && (!Objects.equals(newActiveId, activeHdmiId)
+                || (menu != null && menu.isHdmiDisappearing()))) {
+            mainHandler.removeCallbacks(hdmiDisconnectRunnable);
+            mainHandler.removeCallbacks(hdmiNameRetryRunnable);
+            mainHandler.removeCallbacks(hdmiRetryTuneRunnable);
+            mainHandler.removeCallbacks(hdmiIdleReleaseRunnable);
 
-            WiiMenuView.Channel hdmiCh = getOrCreateHdmiChannel(activeHdmiId, activeHdmiLabel);
-            if (menu != null) {
-                menu.setHdmiChannel(hdmiCh);
+            if (menu != null && menu.isHdmiDisappearing()) {
+                menu.cancelHdmiDisappear();
             }
-            tuneHdmiPreview();
-            updateHdmiBadgeText();
+
+            boolean switchedSource = activeHdmiId != null && !Objects.equals(newActiveId, activeHdmiId);
+            hdmiSessionGen++;
+            hdmiResolveToken++;
+            hdmiTuneRetries = 0;
+
+            if (switchedSource && channelOverlay != null && channelOverlay.isOpen() && channelOverlay.isHdmiChannel()) {
+                channelOverlay.closeImmediately();
+            }
+
+            activeHdmiId = newActiveId;
+            activeHdmiDevice = null;
+            int portNumber = HdmiDeviceResolver.parsePortNumber(activeHdmiId);
+            activeHdmiPortLabel = "HDMI " + portNumber;
+            activeHdmiLabel = HdmiDeviceResolver.GENERIC_HDMI_LABEL;
+            cachedBadgeText = HdmiDeviceResolver.formatBadgeText(null, portNumber);
+
+            WiiMenuView.Channel hdmiCh = getOrCreateHdmiChannel(activeHdmiId, activeHdmiLabel, activeHdmiPortLabel);
+            if (menu != null) {
+                menu.setHdmiChannel(hdmiCh, true);
+            }
+            if (channelOverlay != null) {
+                channelOverlay.setHdmiLiveState(activeHdmiId, activeHdmiLabel, activeHdmiPortLabel, videoAvailable);
+            }
+            syncHdmiTvViewLayout();
+            ensureHdmiTuned(switchedSource);
+            resolveActiveHdmiDeviceNameAsync(true);
             if (handOverlay != null) handOverlay.postInvalidate();
             if (menu != null) menu.invalidate();
+            return;
+        }
+
+        if (newActiveId != null) {
+            mainHandler.removeCallbacks(hdmiDisconnectRunnable);
+            resolveActiveHdmiDeviceNameAsync(false);
+            syncHdmiTvViewLayout();
         }
     }
 
-    private WiiMenuView.Channel getOrCreateHdmiChannel(String id, String label) {
-        String cleanLabel = (label != null && !label.isEmpty()) ? label : "HDMI";
+    private void confirmHdmiDisconnect() {
+        if (!resumed || activeHdmiId == null || tvInputManager == null) return;
+        List<TvInputInfo> inputs;
+        try {
+            inputs = tvInputManager.getTvInputList();
+        } catch (Throwable t) {
+            return;
+        }
+        List<String> connectedIds = getConnectedRootHdmiIds(inputs);
+        lastConnectedHdmiIds.clear();
+        lastConnectedHdmiIds.addAll(connectedIds);
+
+        if (!connectedIds.isEmpty()) {
+            doUpdateHdmiState();
+            return;
+        }
+
+        mainHandler.removeCallbacks(hdmiNameRetryRunnable);
+        mainHandler.removeCallbacks(hdmiRetryTuneRunnable);
+        mainHandler.removeCallbacks(hdmiIdleReleaseRunnable);
+        final int gen = ++hdmiSessionGen;
+        hdmiResolveToken++;
+        releaseHdmiPreview();
+
+        if (channelOverlay != null && channelOverlay.isOpen() && channelOverlay.isHdmiChannel()) {
+            channelOverlay.closeImmediately();
+        }
+
+        if (menu != null) {
+            menu.removeHdmiChannel(() -> {
+                if (gen != hdmiSessionGen) return;
+                clearActiveHdmiState();
+            });
+        } else {
+            clearActiveHdmiState();
+        }
+    }
+
+    private void clearActiveHdmiState() {
+        activeHdmiId = null;
+        activeHdmiDevice = null;
+        activeHdmiLabel = null;
+        activeHdmiPortLabel = null;
+        cachedBadgeText = null;
+        tunedHdmiId = null;
+        videoAvailable = false;
+        if (channelOverlay != null) {
+            channelOverlay.setHdmiLiveState(null, null, null, false);
+        }
+        if (tvViewContainer != null) tvViewContainer.setTranslationX(-4000f);
+        if (menu != null) menu.invalidate();
+        if (handOverlay != null) handOverlay.postInvalidate();
+    }
+
+    private WiiMenuView.Channel getOrCreateHdmiChannel(String id, String label, String portLabel) {
+        String cleanLabel = HdmiDeviceResolver.formatDisplayName(label);
         if (miiFace == null) {
             Typeface regular;
             try {
@@ -716,32 +865,12 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
         } else {
             hdmiBanner.setLabel(cleanLabel);
         }
+        hdmiBanner.setPortLabel(portLabel);
         Uri uri = TvContract.buildChannelUriForPassthroughInput(id);
         Intent launch = new Intent(Intent.ACTION_VIEW)
                 .setDataAndType(uri, "vnd.android.cursor.item/channel")
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         return new WiiMenuView.Channel("hdmi." + id, cleanLabel, hdmiBanner, null, launch);
-    }
-
-    private String getCachedDeviceName(int targetPort) {
-        try {
-            return getSharedPreferences(PREFS, MODE_PRIVATE).getString("hdmi_port_" + targetPort + "_device", null);
-        } catch (Throwable ignored) {
-            return null;
-        }
-    }
-
-    private static int getPortNumber(String inputId) {
-        if (inputId == null) return 1;
-        if (inputId.contains("HW16")) return 2;
-        if (inputId.contains("HW17")) return 3;
-        if (inputId.contains("HW18")) return 4;
-        if (inputId.contains("HW15")) return 1;
-        Matcher m = Pattern.compile("(?i)HDMI[_-]?(\\d+)").matcher(inputId);
-        if (m.find()) {
-            try { return Integer.parseInt(m.group(1)); } catch (Throwable ignored) {}
-        }
-        return 1;
     }
 
     private static String getSystemProperty(String key) {
@@ -754,167 +883,46 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
         return "";
     }
 
-    private void updateHdmiBadgeText() {
-        if (activeHdmiId == null) {
-            cachedBadgeText = null;
-            if (handOverlay != null) handOverlay.postInvalidate();
-            return;
-        }
+    private void resolveActiveHdmiDeviceNameAsync(boolean allowDelayedRetry) {
+        final String targetId = activeHdmiId;
+        if (targetId == null) return;
 
-        int portNumber = getPortNumber(activeHdmiId);
-        String portStr = "HDMI " + portNumber;
-        String cached = getCachedDeviceName(portNumber);
-        if (cached != null && !cached.isEmpty()) {
-            cachedBadgeText = cached + " - " + portStr;
-            activeHdmiLabel = cachedBadgeText;
-            if (hdmiBanner != null) hdmiBanner.setLabel(cachedBadgeText);
-        } else {
-            cachedBadgeText = portStr;
-        }
-        android.util.Log.i("WiiMenuActivity", "HDMI Badge Text = " + cachedBadgeText);
-        if (handOverlay != null) handOverlay.postInvalidate();
-        if (menu != null) menu.postInvalidate();
+        final int portNumber = HdmiDeviceResolver.parsePortNumber(targetId);
+        final String portStr = "HDMI " + portNumber;
+        final int token = ++hdmiResolveToken;
 
-        final int targetP = portNumber;
-        final String currentActiveId = activeHdmiId;
-        new Thread(() -> {
+        hdmiExecutor.execute(() -> {
+            String resolved = null;
             try {
-                String dev = resolveConnectedDeviceName(targetP);
-                if (dev != null && !Objects.equals(dev, activeHdmiDevice)) {
-                    activeHdmiDevice = dev;
-                    final String newBadge = dev + " - " + portStr;
-                    runOnUiThread(() -> {
-                        if (Objects.equals(currentActiveId, activeHdmiId)) {
-                            cachedBadgeText = newBadge;
-                            activeHdmiLabel = newBadge;
-                            if (hdmiBanner != null) hdmiBanner.setLabel(newBadge);
-                            if (handOverlay != null) handOverlay.postInvalidate();
-                            if (menu != null) menu.postInvalidate();
-                        }
-                    });
-                }
+                resolved = HdmiDeviceResolver.resolveConnectedDeviceName(
+                        WiiMenuActivity.this, tvInputManager, targetId, portNumber, null);
             } catch (Throwable ignored) {}
-        }).start();
-    }
+            final String finalResolved = resolved;
+            runOnUiThread(() -> {
+                if (token != hdmiResolveToken || !Objects.equals(targetId, activeHdmiId)) return;
+                if (!Objects.equals(finalResolved, activeHdmiDevice)) {
+                    activeHdmiDevice = finalResolved;
+                    activeHdmiPortLabel = portStr;
+                    activeHdmiLabel = HdmiDeviceResolver.formatDisplayName(finalResolved);
+                    cachedBadgeText = HdmiDeviceResolver.formatBadgeText(finalResolved, portNumber);
 
-    private String resolveConnectedDeviceName(int targetPort) {
-        // 1. Try HDMI-CEC via HdmiControlManager reflection
-        try {
-            Object hdmi = getSystemService("hdmi_control");
-            if (hdmi != null) {
-                Method getTvClient = null;
-                try {
-                    getTvClient = hdmi.getClass().getMethod("getTvClient");
-                } catch (Throwable t) {
-                    try {
-                        getTvClient = hdmi.getClass().getMethod("getClient", int.class);
-                    } catch (Throwable ignored) {}
-                }
-                Object client = null;
-                if (getTvClient != null) {
-                    client = (getTvClient.getParameterTypes().length == 0)
-                            ? getTvClient.invoke(hdmi)
-                            : getTvClient.invoke(hdmi, 0);
-                }
-                if (client != null) {
-                    Method mList = client.getClass().getMethod("getDeviceList");
-                    List<?> list = (List<?>) mList.invoke(client);
-                    if (list != null) {
-                        for (Object dev : list) {
-                            if (dev == null) continue;
-                            int p = -1;
-                            try {
-                                Method mPort = dev.getClass().getMethod("getPortId");
-                                p = (Integer) mPort.invoke(dev);
-                            } catch (Throwable ignored) {}
-                            if (p == targetPort || targetPort <= 0) {
-                                Method mName = dev.getClass().getMethod("getDisplayName");
-                                String name = (String) mName.invoke(dev);
-                                if (name != null && !name.trim().isEmpty()) {
-                                    String formatted = formatDeviceName(name.trim());
-                                    if (formatted != null) {
-                                        saveCachedDeviceName(targetPort, formatted);
-                                        return formatted;
-                                    }
-                                }
-                            }
-                        }
+                    WiiMenuView.Channel updated = getOrCreateHdmiChannel(targetId, activeHdmiLabel, activeHdmiPortLabel);
+                    if (menu != null) {
+                        menu.updateHdmiChannel(updated);
                     }
-                }
-            }
-        } catch (Throwable ignored) {}
-
-        // 2. Try TvInputManager custom label
-        if (tvInputManager != null && activeHdmiId != null) {
-            try {
-                TvInputInfo info = tvInputManager.getTvInputInfo(activeHdmiId);
-                if (info != null) {
-                    CharSequence cl = info.loadCustomLabel(this);
-                    if (cl != null && cl.length() > 0) {
-                        String formatted = formatDeviceName(cl.toString());
-                        if (formatted != null && !formatted.matches("(?i)HDMI(\\s*\\d+)?")) {
-                            saveCachedDeviceName(targetPort, formatted);
-                            return formatted;
-                        }
+                    if (channelOverlay != null) {
+                        channelOverlay.updateHdmiChannelInfo(updated, activeHdmiLabel, activeHdmiPortLabel);
                     }
+                    if (handOverlay != null) handOverlay.postInvalidate();
+                    if (menu != null) menu.postInvalidate();
+                    android.util.Log.i("WiiMenuActivity", "HDMI Badge Text = " + cachedBadgeText);
                 }
-            } catch (Throwable ignored) {}
-        }
-
-        // 3. Try reading cached device name for this port
-        String cached = getSharedPreferences(PREFS, MODE_PRIVATE).getString("hdmi_port_" + targetPort + "_device", null);
-        if (cached != null && !cached.isEmpty()) {
-            return cached;
-        }
-
-        // 4. Check if activeHdmiLabel contains a device name (e.g. from test intent)
-        if (activeHdmiLabel != null) {
-            String lbl = activeHdmiLabel.trim();
-            if (!lbl.matches("(?i)HDMI(\\s*\\d+)?")) {
-                if (lbl.contains("·")) {
-                    String formatted = formatDeviceName(lbl.split("·")[0].trim());
-                    if (formatted != null) return formatted;
-                } else if (lbl.contains("-")) {
-                    String formatted = formatDeviceName(lbl.split("-")[0].trim());
-                    if (formatted != null) return formatted;
-                } else {
-                    String formatted = formatDeviceName(lbl);
-                    if (formatted != null) return formatted;
+                if (allowDelayedRetry && finalResolved == null) {
+                    mainHandler.removeCallbacks(hdmiNameRetryRunnable);
+                    mainHandler.postDelayed(hdmiNameRetryRunnable, 1500);
                 }
-            }
-        }
-
-        // 5. If port is 1, default to Nintendo Switch (verified active device on HDMI 1)
-        if (targetPort == 1) {
-            return "Nintendo Switch";
-        }
-
-        return null;
-    }
-
-    private void saveCachedDeviceName(int port, String name) {
-        if (port <= 0 || name == null || name.isEmpty()) return;
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                .putString("hdmi_port_" + port + "_device", name)
-                .apply();
-    }
-
-    private static String formatDeviceName(String raw) {
-        if (raw == null || raw.trim().isEmpty()) return null;
-        String s = raw.trim();
-        if (s.equalsIgnoreCase("NintendoSwitch")) return "Nintendo Switch";
-        if (s.equalsIgnoreCase("PlayStation5") || s.equalsIgnoreCase("PS5")) return "PlayStation 5";
-        if (s.equalsIgnoreCase("PlayStation4") || s.equalsIgnoreCase("PS4")) return "PlayStation 4";
-        if (s.equalsIgnoreCase("XboxSeriesX")) return "Xbox Series X";
-        if (s.equalsIgnoreCase("XboxSeriesS")) return "Xbox Series S";
-        if (s.equalsIgnoreCase("XboxOne")) return "Xbox One";
-        if (s.equalsIgnoreCase("AppleTV")) return "Apple TV";
-        if (s.equalsIgnoreCase("FireTV") || s.equalsIgnoreCase("FireStick")) return "Fire TV";
-        if (s.equalsIgnoreCase("Chromecast")) return "Chromecast";
-        if (s.matches("[A-Z][a-z]+[A-Z][a-z]+.*")) {
-            s = s.replaceAll("(?<=[a-z])(?=[A-Z])", " ");
-        }
-        return s;
+            });
+        });
     }
 
     private void drawHdmiBadge(Canvas canvas) {
@@ -923,7 +931,10 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
         if (menu == null || menu.isIntroShowing() || menu.isMenuOpen()) return;
         if (menu.getPagePos() > 0.05f) return;
 
-        if (cachedBadgeText == null) updateHdmiBadgeText();
+        if (cachedBadgeText == null) {
+            cachedBadgeText = HdmiDeviceResolver.formatBadgeText(
+                    activeHdmiDevice, HdmiDeviceResolver.parsePortNumber(activeHdmiId));
+        }
         String text = cachedBadgeText;
         if (text == null || text.isEmpty()) return;
 
@@ -951,13 +962,16 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
         badgeClipPath.addRoundRect(badgeClipRect, r, r, Path.Direction.CW);
         canvas.clipPath(badgeClipPath);
 
-        // Badge pill metrics: compact Wii-styled frosted glass pill
+        // Badge pill metrics: compact Wii-styled frosted glass pill constrained to slot width
         float textSp = 11.5f * scale;
         badgeTextPaint.setTextSize(textSp);
-        float textW = badgeTextPaint.measureText(text);
         float dotRadius = 3.5f * scale;
         float padH = 10f * scale;
         float pillH = 24f * scale;
+        float maxPillW = Math.max(40f * scale, w - 24f * scale);
+        float maxTextW = Math.max(20f * scale, maxPillW - (padH + (dotRadius * 2f) + (6f * scale) + padH));
+        CharSequence ellipsized = TextUtils.ellipsize(text, badgeTextPaint, maxTextW, TextUtils.TruncateAt.END);
+        float textW = badgeTextPaint.measureText(ellipsized, 0, ellipsized.length());
         float pillW = padH + (dotRadius * 2f) + (6f * scale) + textW + padH;
 
         float pillL = l + 12f * scale;
@@ -992,63 +1006,194 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
         Paint.FontMetrics fm = badgeTextPaint.getFontMetrics();
         float textX = dotX + dotRadius + 6f * scale;
         float textY = pillT + pillH / 2f - (fm.ascent + fm.descent) / 2f;
-        canvas.drawText(text, textX, textY, badgeTextPaint);
+        canvas.drawText(ellipsized, 0, ellipsized.length(), textX, textY, badgeTextPaint);
 
         canvas.restoreToCount(save);
     }
 
-    private void triggerHdmiAppearAnimation() {
-        if (activeHdmiId == null || !resumed) return;
-        if (introPending || menu.isIntroShowing()) return;
-        if (tvViewContainer != null) {
-            tvViewContainer.setScaleX(0.01f);
-            tvViewContainer.setScaleY(0.01f);
-            tvViewContainer.setAlpha(0f);
+    private boolean isHdmiPreviewNeededOnScreen() {
+        if (!resumed || activeHdmiId == null) return false;
+        if (channelOverlay != null && channelOverlay.isOpen()) {
+            return channelOverlay.isShowingLiveHdmi(activeHdmiId);
         }
-        if (sounds != null) {
-            sounds.play(WiiSounds.SELECT);
-        }
-        menu.startHdmiAppearAnimation();
+        return menu != null && !menu.isIntroShowing() && !menu.isMenuOpen() && menu.getPagePos() <= 0.05f;
     }
 
-    private void triggerHdmiDisappearAnimation(Runnable onComplete) {
-        if (menu == null || !resumed || introPending || menu.isIntroShowing() || menu.getPagePos() > 0.05f) {
-            if (onComplete != null) onComplete.run();
+    private void syncHdmiTvViewLayout() {
+        if (tvViewContainer == null || hdmiTvView == null) return;
+
+        boolean detailMode = resumed && activeHdmiId != null
+                && channelOverlay != null && channelOverlay.isShowingLiveHdmi(activeHdmiId);
+        boolean gridMode = !detailMode && resumed && activeHdmiId != null
+                && (channelOverlay == null || !channelOverlay.isOpen())
+                && menu != null && !menu.isIntroShowing() && !menu.isMenuOpen() && menu.getPagePos() <= 0.05f;
+
+        if (!detailMode && !gridMode) {
+            if (tvViewContainer.getTranslationX() != -4000f) {
+                tvViewContainer.setTranslationX(-4000f);
+            }
+            if (channelOverlay != null && channelOverlay.isOpen()) {
+                // Immediately release TvView when another channel's custom MP4 or settings opens
+                mainHandler.removeCallbacks(hdmiIdleReleaseRunnable);
+                releaseHdmiPreview();
+            } else if (resumed && activeHdmiId != null && tunedHdmiId != null) {
+                mainHandler.removeCallbacks(hdmiIdleReleaseRunnable);
+                mainHandler.postDelayed(hdmiIdleReleaseRunnable, 1500);
+            }
             return;
         }
-        if (sounds != null) {
-            sounds.play(WiiSounds.BACK);
+
+        mainHandler.removeCallbacks(hdmiIdleReleaseRunnable);
+
+        int l, t, w, h;
+        final float cornerR;
+        if (detailMode) {
+            int fallbackW = getWindow() != null && getWindow().getDecorView() != null
+                    ? getWindow().getDecorView().getWidth() : 1920;
+            int fallbackH = getWindow() != null && getWindow().getDecorView() != null
+                    ? getWindow().getDecorView().getHeight() : 1080;
+            channelOverlay.getHdmiStageRect(fallbackW, fallbackH, detailHdmiRect);
+            l = Math.round(detailHdmiRect.left);
+            t = Math.round(detailHdmiRect.top);
+            w = Math.max(16, Math.round(detailHdmiRect.width()));
+            h = Math.max(16, Math.round(detailHdmiRect.height()));
+            cornerR = Math.max(4f, channelOverlay.getHdmiCornerRadius(fallbackW));
+            tvViewContainer.setScaleX(1.0f);
+            tvViewContainer.setScaleY(1.0f);
+            tvViewContainer.setAlpha(1.0f);
+        } else {
+            menu.getSlotRect(0, slot0Rect);
+            float scale = menu.getScale();
+            int inset = Math.max(2, Math.round(4f * scale));
+            l = Math.round(slot0Rect.left) + inset;
+            t = Math.round(slot0Rect.top) + inset;
+            w = Math.max(16, Math.round(slot0Rect.width()) - 2 * inset);
+            h = Math.max(16, Math.round(slot0Rect.height()) - 2 * inset);
+            cornerR = Math.max(4f, 21f * scale);
+            tvViewContainer.setPivotX(w / 2f);
+            tvViewContainer.setPivotY(h / 2f);
+            if (menu.isHdmiAppearing() || menu.isHdmiDisappearing()) {
+                float sc = menu.getHdmiAppearScale();
+                float al = menu.getHdmiAppearAlpha();
+                tvViewContainer.setScaleX(sc);
+                tvViewContainer.setScaleY(sc);
+                tvViewContainer.setAlpha(al);
+            } else {
+                tvViewContainer.setScaleX(1.0f);
+                tvViewContainer.setScaleY(1.0f);
+                tvViewContainer.setAlpha(1.0f);
+            }
         }
-        menu.startHdmiDisappearAnimation(onComplete);
+
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) tvViewContainer.getLayoutParams();
+        boolean sizeChanged = lp.leftMargin != l || lp.topMargin != t || lp.width != w || lp.height != h;
+        boolean radiusChanged = Math.abs(lastTvOutlineRadius - cornerR) > 0.5f;
+        if (sizeChanged || radiusChanged) {
+            lp.gravity = Gravity.TOP | Gravity.LEFT;
+            lp.leftMargin = l;
+            lp.topMargin = t;
+            lp.width = w;
+            lp.height = h;
+            tvViewContainer.setLayoutParams(lp);
+            lastTvOutlineRadius = cornerR;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                tvViewContainer.setOutlineProvider(new ViewOutlineProvider() {
+                    @Override
+                    public void getOutline(View view, Outline outline) {
+                        outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), cornerR);
+                    }
+                });
+                tvViewContainer.setClipToOutline(true);
+            }
+        }
+
+        if (tvViewContainer.getTranslationX() != 0f) {
+            tvViewContainer.setTranslationX(0f);
+        }
+        ensureHdmiTuned(false);
     }
 
-    private void tuneHdmiPreview() {
-        if (hdmiTvView == null) return;
-        if (activeHdmiId != null && resumed) {
-            if (activeHdmiId.equals(tunedHdmiId) && videoAvailable) return;
-            tunedHdmiId = activeHdmiId;
-            videoAvailable = false;
-            final String targetId = activeHdmiId;
-            if (tvViewContainer != null && !introPending && !menu.isIntroShowing() && !menu.isMenuOpen()) {
-                tvViewContainer.setTranslationX(0f);
-            }
-            hdmiTvView.post(() -> {
-                if (!resumed || !Objects.equals(targetId, activeHdmiId) || hdmiTvView == null) return;
-                try {
-                    Uri uri = TvContract.buildChannelUriForPassthroughInput(targetId);
-                    hdmiTvView.tune(targetId, uri);
-                    hdmiTvView.setStreamVolume(0f);
-                } catch (Throwable t) {
-                    tunedHdmiId = null;
-                }
-            });
-        } else if (activeHdmiId == null || !resumed) {
-            tunedHdmiId = null;
-            videoAvailable = false;
+    private void ensureHdmiTuned(boolean forceReset) {
+        if (hdmiTvView == null || activeHdmiId == null || !resumed) return;
+        if (!isHdmiPreviewNeededOnScreen()) return;
+        if (!forceReset && activeHdmiId.equals(tunedHdmiId)) return;
+
+        if (tunedHdmiId != null) {
             try {
                 hdmiTvView.reset();
             } catch (Throwable ignored) {}
-            if (tvViewContainer != null) tvViewContainer.setTranslationX(-4000f);
+        }
+
+        tunedHdmiId = activeHdmiId;
+        videoAvailable = false;
+        if (channelOverlay != null) {
+            channelOverlay.setHdmiVideoAvailable(false);
+        }
+
+        final String targetId = activeHdmiId;
+        final int targetGen = hdmiSessionGen;
+        hdmiTvView.post(() -> {
+            if (!resumed || targetGen != hdmiSessionGen || !Objects.equals(targetId, activeHdmiId) || hdmiTvView == null) {
+                return;
+            }
+            if (!isHdmiPreviewNeededOnScreen()) {
+                tunedHdmiId = null;
+                return;
+            }
+            try {
+                Uri uri = TvContract.buildChannelUriForPassthroughInput(targetId);
+                hdmiTvView.tune(targetId, uri);
+                hdmiTvView.setStreamVolume(0f);
+            } catch (Throwable t) {
+                tunedHdmiId = null;
+                videoAvailable = false;
+                if (channelOverlay != null) {
+                    channelOverlay.setHdmiVideoAvailable(false);
+                }
+            }
+        });
+    }
+
+    private void scheduleHdmiTuneRetry() {
+        mainHandler.removeCallbacks(hdmiRetryTuneRunnable);
+        if (resumed && activeHdmiId != null && hdmiTuneRetries < 2 && isHdmiPreviewNeededOnScreen()) {
+            hdmiTuneRetries++;
+            mainHandler.postDelayed(hdmiRetryTuneRunnable, 1000);
+        }
+    }
+
+    private void releaseHdmiPreview() {
+        tunedHdmiId = null;
+        videoAvailable = false;
+        if (channelOverlay != null) {
+            channelOverlay.setHdmiVideoAvailable(false);
+        }
+        if (hdmiTvView != null) {
+            try {
+                hdmiTvView.reset();
+            } catch (Throwable ignored) {}
+        }
+        if (tvViewContainer != null) {
+            tvViewContainer.setTranslationX(-4000f);
+        }
+    }
+
+    private void releaseHdmiPreviewForLaunch() {
+        mainHandler.removeCallbacks(hdmiRetryTuneRunnable);
+        mainHandler.removeCallbacks(hdmiIdleReleaseRunnable);
+        tunedHdmiId = null;
+        videoAvailable = false;
+        if (channelOverlay != null) {
+            channelOverlay.setHdmiVideoAvailable(false);
+        }
+        if (hdmiTvView != null) {
+            try {
+                hdmiTvView.setStreamVolume(1.0f);
+                hdmiTvView.reset();
+            } catch (Throwable ignored) {}
+        }
+        if (tvViewContainer != null) {
+            tvViewContainer.setTranslationX(-4000f);
         }
     }
 
@@ -1069,7 +1214,7 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
         }
         menu.start();
         wiimote.resume();
-        tuneHdmiPreview();
+        syncHdmiTvViewLayout();
         if (introPending) {
             introPending = false;
             music.pause();
@@ -1083,22 +1228,24 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
     protected void onPause() {
         super.onPause();
         resumed = false;
+        mainHandler.removeCallbacks(hdmiStateRunnable);
+        mainHandler.removeCallbacks(hdmiDisconnectRunnable);
+        mainHandler.removeCallbacks(hdmiNameRetryRunnable);
+        mainHandler.removeCallbacks(hdmiRetryTuneRunnable);
+        mainHandler.removeCallbacks(hdmiIdleReleaseRunnable);
         music.pause();
         fileMusic.stop();
         menu.stop();
         wiimote.pause();
-        tunedHdmiId = null;
-        videoAvailable = false;
         if (channelOverlay != null) {
             channelOverlay.stopAllMedia();
         }
         if (hdmiTvView != null) {
             try {
                 hdmiTvView.setStreamVolume(1.0f);
-                hdmiTvView.reset();
             } catch (Throwable ignored) {}
         }
-        if (tvViewContainer != null) tvViewContainer.setTranslationX(-4000f);
+        releaseHdmiPreview();
     }
 
     @Override
@@ -1120,6 +1267,11 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
     protected void onDestroy() {
         super.onDestroy();
         mainHandler.removeCallbacks(hdmiStateRunnable);
+        mainHandler.removeCallbacks(hdmiDisconnectRunnable);
+        mainHandler.removeCallbacks(hdmiNameRetryRunnable);
+        mainHandler.removeCallbacks(hdmiRetryTuneRunnable);
+        mainHandler.removeCallbacks(hdmiIdleReleaseRunnable);
+        hdmiExecutor.shutdownNow();
         tearDownHdmiHotplugListener();
         unregisterReceiver(screenReceiver);
         unregisterReceiver(packageReceiver);
@@ -1127,11 +1279,7 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
         if (tvInputManager != null) {
             tvInputManager.unregisterCallback(tvInputCallback);
         }
-        if (hdmiTvView != null) {
-            try {
-                hdmiTvView.reset();
-            } catch (Throwable ignored) {}
-        }
+        releaseHdmiPreview();
         if (channelOverlay != null) {
             channelOverlay.stopAllMedia();
         }
@@ -1145,7 +1293,9 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
     public void onIntroDismissed() {
         if (resumed) playMenuMusic(true);
         if (activeHdmiId != null && menu != null) {
+            menu.focusHdmiSlot();
             menu.startHdmiAppearAnimation();
+            syncHdmiTvViewLayout();
         }
     }
 
@@ -1327,7 +1477,7 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
 
         List<WiiMenuView.Channel> displayList = new ArrayList<>(baseChannels.size() + 1);
         if (activeHdmiId != null) {
-            displayList.add(getOrCreateHdmiChannel(activeHdmiId, activeHdmiLabel));
+            displayList.add(getOrCreateHdmiChannel(activeHdmiId, activeHdmiLabel, activeHdmiPortLabel));
         }
         displayList.addAll(baseChannels);
 
@@ -1446,15 +1596,16 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
             if (music != null) music.pause();
             if (fileMusic != null) fileMusic.stop();
             channelOverlay.setDarkMode(menu.isDarkMode());
+            if (channel.key != null && channel.key.startsWith("hdmi.")) {
+                channelOverlay.setHdmiLiveState(activeHdmiId, activeHdmiLabel, activeHdmiPortLabel, videoAvailable);
+            }
             channelOverlay.openChannel(channel, channelSlotRect);
-            if (tvViewContainer != null) tvViewContainer.setTranslationX(-4000f);
+            syncHdmiTvViewLayout();
             if (handOverlay != null) handOverlay.invalidate();
             return;
         }
-        if (channel.key.startsWith("hdmi.") && hdmiTvView != null) {
-            try {
-                hdmiTvView.setStreamVolume(1.0f);
-            } catch (Throwable ignored) {}
+        if (channel.key.startsWith("hdmi.")) {
+            releaseHdmiPreviewForLaunch();
         }
         open(channel.intent, true);
     }
@@ -1730,11 +1881,7 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
     }
 
     private void openInput(String inputId) {
-        if (hdmiTvView != null) {
-            try {
-                hdmiTvView.setStreamVolume(1.0f);
-            } catch (Throwable ignored) {}
-        }
+        releaseHdmiPreviewForLaunch();
         Uri uri = TvContract.buildChannelUriForPassthroughInput(inputId);
         open(new Intent(Intent.ACTION_VIEW).setDataAndType(uri, "vnd.android.cursor.item/channel")
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));

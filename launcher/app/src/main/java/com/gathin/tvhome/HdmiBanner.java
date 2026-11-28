@@ -12,6 +12,8 @@ import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.os.SystemClock;
+import android.text.TextPaint;
+import android.text.TextUtils;
 
 /**
  * Animated Wii Channel tile for an active HDMI input.
@@ -21,9 +23,11 @@ import android.os.SystemClock;
 final class HdmiBanner extends Drawable implements WiiMenuView.LiveArt {
 
     private String label;
+    private String portLabel;
     private final Typeface face;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final TextPaint textPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
     private final RectF rect = new RectF();
     private final Path plug = new Path();
 
@@ -31,10 +35,17 @@ final class HdmiBanner extends Drawable implements WiiMenuView.LiveArt {
         this.label = (label != null && !label.isEmpty()) ? label : "HDMI";
         this.face = face;
         stroke.setStyle(Paint.Style.STROKE);
+        textPaint.setTypeface(face != null ? face : Typeface.SANS_SERIF);
+        textPaint.setTextAlign(Paint.Align.CENTER);
     }
 
     public void setLabel(String label) {
         this.label = (label != null && !label.isEmpty()) ? label : "HDMI";
+        invalidateSelf();
+    }
+
+    public void setPortLabel(String portLabel) {
+        this.portLabel = (portLabel != null && !portLabel.isEmpty()) ? portLabel : null;
         invalidateSelf();
     }
 
@@ -131,18 +142,32 @@ final class HdmiBanner extends Drawable implements WiiMenuView.LiveArt {
         paint.setColor(0xFF00E676);
         c.drawText("EN VIVO", w * 0.16f + 12f, badgeY, paint);
 
-        // 6. Label (e.g. "HDMI 1", "PlayStation", etc.)
-        paint.setTextSize(h * 0.16f);
-        paint.setTextAlign(Paint.Align.CENTER);
-        paint.setColor(0x99000000);
-        c.drawText(label, cx + 1f, h * 0.82f + 1f, paint);
-        paint.setColor(0xFFFFFFFF);
-        c.drawText(label, cx, h * 0.82f, paint);
+        // 6. Label (e.g. "Nintendo Switch", "PlayStation 5", "PC", or "Fuente HDMI conectada")
+        float maxTextW = w * 0.88f;
+        float textSize = h * 0.145f;
+        float minTextSize = h * 0.09f;
+        textPaint.setTypeface(face != null ? face : Typeface.SANS_SERIF);
+        textPaint.setTextAlign(Paint.Align.CENTER);
+        textPaint.setTextSize(textSize);
+        float measured = textPaint.measureText(label);
+        if (measured > maxTextW && measured > 0f) {
+            textSize = Math.max(minTextSize, textSize * (maxTextW / measured));
+            textPaint.setTextSize(textSize);
+        }
+        CharSequence ellipsizedLabel = TextUtils.ellipsize(label, textPaint, maxTextW, TextUtils.TruncateAt.END);
+        textPaint.setColor(0x99000000);
+        c.drawText(ellipsizedLabel, 0, ellipsizedLabel.length(), cx + 1f, h * 0.81f + 1f, textPaint);
+        textPaint.setColor(0xFFFFFFFF);
+        c.drawText(ellipsizedLabel, 0, ellipsizedLabel.length(), cx, h * 0.81f, textPaint);
 
-        // 7. Subtext
-        paint.setTextSize(h * 0.08f);
-        paint.setColor(0xFF64B5F6);
-        c.drawText("Presiona para ver", cx, h * 0.93f, paint);
+        // 7. Subtext (port + prompt)
+        String sub = (portLabel != null && !portLabel.isEmpty())
+                ? (portLabel + " \u00B7 Presiona para ver")
+                : "Presiona para ver";
+        textPaint.setTextSize(h * 0.075f);
+        textPaint.setColor(0xFF64B5F6);
+        CharSequence ellipsizedSub = TextUtils.ellipsize(sub, textPaint, maxTextW, TextUtils.TruncateAt.END);
+        c.drawText(ellipsizedSub, 0, ellipsizedSub.length(), cx, h * 0.925f, textPaint);
 
         c.restoreToCount(save);
     }
