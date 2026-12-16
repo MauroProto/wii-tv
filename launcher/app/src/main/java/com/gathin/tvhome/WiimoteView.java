@@ -44,6 +44,8 @@ final class WiimoteView extends View {
     private Shader backdrop;
     private float s = 1f;
     private int phones;
+    private String phoneCount;
+    private final FrameRequest frame = new FrameRequest(this);
     private boolean online = true, joined, running;
     /** How far the drawn remote leans after the phone's last moves, in degrees; it settles back upright. */
     private float tilt;
@@ -63,6 +65,7 @@ final class WiimoteView extends View {
         title = context.getString(R.string.wiimote_channel_name);
         subtitle = context.getString(R.string.wiimote_title);
         waiting = context.getString(R.string.wiimote_waiting);
+        phoneCount = waiting;
         joinedText = context.getString(R.string.wiimote_joined);
         offline = context.getString(R.string.wiimote_offline);
         hint = context.getString(R.string.wiimote_hint);
@@ -92,6 +95,7 @@ final class WiimoteView extends View {
 
     void setPhones(int count, boolean justJoined) {
         phones = count;
+        phoneCount = count > 0 ? getResources().getQuantityString(R.plurals.wiimote_phones, count, count) : waiting;
         if (justJoined) joined = true;
         invalidate();
     }
@@ -116,6 +120,7 @@ final class WiimoteView extends View {
 
     void pause() {
         running = false;
+        frame.cancel();
     }
 
     @Override
@@ -148,7 +153,8 @@ final class WiimoteView extends View {
         c.rotate(-6f + 3f * (float) Math.sin(t * 1.3f) + tilt);
         float rh = 680f * s;
         if (waitingNow) waves(c, -rh / 2f - 24f * s, t);
-        remote.draw(c, rh, lights(t));
+        int lit = lights(t);
+        remote.draw(c, rh, lit);
         c.restoreToCount(save);
 
         text.setTextAlign(Paint.Align.LEFT);
@@ -200,15 +206,13 @@ final class WiimoteView extends View {
         }
 
         float ly = 845f * s;
-        int lit = lights(t);
         for (int i = 0; i < 4; i++) {
             float x = 864f * s + i * 58f * s;
             r.set(x, ly - 9f * s, x + 42f * s, ly + 9f * s);
             fill.setColor((lit >> i & 1) != 0 ? RemoteArt.BLUE : 0xFFD3D9DE);
             c.drawRoundRect(r, 9f * s, 9f * s, fill);
         }
-        String status = !online ? offline : joined ? joinedText : phones > 0
-                ? getResources().getQuantityString(R.plurals.wiimote_phones, phones, phones) : waiting;
+        String status = !online ? offline : joined ? joinedText : phoneCount;
         text.setTypeface(regular);
         text.setTextAlign(Paint.Align.LEFT);
         text.setTextSize(38f * s);
@@ -220,7 +224,7 @@ final class WiimoteView extends View {
         text.setColor(SOFT);
         c.drawText(hint, w / 2f, 1015f * s, text);
 
-        if (running) postInvalidateDelayed(FRAME_MS);
+        if (running) frame.schedule(FRAME_MS);
     }
 
     /** The player lights: one sweeping across while it waits, then one for each phone. */

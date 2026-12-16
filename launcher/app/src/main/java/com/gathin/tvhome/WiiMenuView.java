@@ -278,7 +278,7 @@ public class WiiMenuView extends View {
     private int stillGen;
     private Still still;
 
-    private final Runnable frame = this::invalidate;
+    private final FrameRequest frame = new FrameRequest(this);
     private final Runnable blink = new Runnable() {
         @Override
         public void run() {
@@ -367,6 +367,18 @@ public class WiiMenuView extends View {
         scheduleHoverSound();
     }
 
+    /** Editing a Mii leaves the other tiles, their cached art and the owner's order alone. */
+    void updateMiiChannel(Channel channel) {
+        for (int i = 0; i < channels.size(); i++) {
+            if (channels.get(i).banner instanceof MiiBanner) {
+                channels.set(i, channel);
+                stillGen++;
+                invalidate();
+                return;
+            }
+        }
+    }
+
     void setIntroText(String title, String body, String cont) {
         introTitle = title;
         introBodyText = body;
@@ -411,7 +423,7 @@ public class WiiMenuView extends View {
 
     void stop() {
         started = false;
-        removeCallbacks(frame);
+        frame.cancel();
         removeCallbacks(blink);
         removeCallbacks(autoContinue);
         removeCallbacks(hoverSound);
@@ -604,11 +616,12 @@ public class WiiMenuView extends View {
     }
 
     /** OK opens on the way up, so that holding it can pick the channel up instead. */
-    boolean handleKeyUp(int keyCode) {
-        if (!isOk(keyCode) || !okHeld) return false;
+    boolean handleKeyUp(KeyEvent event) {
+        if (!isOk(event.getKeyCode()) || !okHeld) return false;
         okHeld = false;
         removeCallbacks(okHeldLong);
-        if (!carrying && !menuOpen && introAlpha <= 0f) activate();
+        // A phone going offline with A down releases the key with FLAG_CANCELED.
+        if (!event.isCanceled() && !carrying && !menuOpen && introAlpha <= 0f) activate();
         return true;
     }
 
@@ -1004,12 +1017,16 @@ public class WiiMenuView extends View {
         clockStale = true;
         stillGen++;
         introBody = null;
+        clearChannelArt();
+        handPlaced = false;
+        rebuild();
+    }
+
+    private void clearChannelArt() {
         for (Channel c : channels) {
             c.art = null;
             c.shader = null;
         }
-        handPlaced = false;
-        rebuild();
     }
 
     /** Recomputes the per-pixel layers off the UI thread; until they arrive the screen shows plain grey. */
@@ -1250,6 +1267,7 @@ public class WiiMenuView extends View {
         if (clockDue(clockStale, SystemClock.uptimeMillis() - clockAtMs)) updateClock();
         collectItems();
 
+        boolean covered = Math.round(introAlpha * 255) >= 255;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && c.isHardwareAccelerated()) {
             markDirect();
             if (still == null) still = new Still();
@@ -1261,18 +1279,19 @@ public class WiiMenuView extends View {
             // Drawn even under the opaque welcome screen: a node left out of a frame loses its layer, and the
             // fade-out would then start with a full re-render.
             still.draw(c);
-            boolean covered = Math.round(introAlpha * 255) >= 255;
             for (int i = 0; i < itemCount; i++) {
                 if (itemDirect[i] && (!covered || itemKind[i] == IT_INTRO)) drawItem(c, i);
             }
+        } else if (covered) {
+            // No layer to keep warm on older TVs. The opaque notice covers every other item.
+            drawIntro(c);
         } else {
             for (int i = 0; i < itemCount; i++) drawItem(c, i);
         }
 
         long delay = frameDelay(started, moving, introAlpha > 0f, liveShown);
-        if (delay == 0) postOnAnimation(frame);
-        else if (delay > 0) postDelayed(frame, delay);
-        else lastFrameNanos = 0;
+        frame.schedule(delay);
+        if (delay < 0) lastFrameNanos = 0;
     }
 
     static long frameDelay(boolean started, boolean moving, boolean intro, boolean live) {
@@ -1285,16 +1304,21 @@ public class WiiMenuView extends View {
         return stale || elapsedMs >= CLOCK_CHECK_MS;
     }
 
-    /** Lets go of the still layer while the menu is hidden; the next frame records it again. */
-    void trimMemory() {
+    /** Keep tiles cached on a normal app switch. Under pressure they can be redrawn from their drawables. */
+    void trimMemory(boolean background) {
         if (still != null) still.discard();
+        if (background) clearChannelArt();
         lastSigLen = -1;
-        invalidate();
+        if (started) invalidate();
     }
 
     /** Lists this frame's parts in drawing order, with their screen bounds and whether each moves. */
     private void collectItems() {
-        int cap = pages * SLOTS_PER_PAGE + 16;
+        // Even halfway through a slide, only the nearest page and its neighbours can reach the screen.
+        int centre = Math.round(pagePos);
+        int first = Math.max(0, centre - 1) * SLOTS_PER_PAGE;
+        int end = Math.min(pages, centre + 2) * SLOTS_PER_PAGE;
+        int cap = 3 * SLOTS_PER_PAGE + 16;
         if (itemKind.length < cap) {
             itemKind = new int[cap];
             itemArg = new int[cap];
@@ -1306,8 +1330,7 @@ public class WiiMenuView extends View {
         liveShown = false;
         add(IT_BASE, 0, 0f, 0f, w, h, false);
         boolean scrolling = pagePos != page;
-        int total = pages * SLOTS_PER_PAGE;
-        for (int sl = 0; sl < total; sl++) {
+        for (int sl = first; sl < end; sl++) {
             if (sl == focus) continue;
             slotRect(sl, pagePos, rect);
             if (rect.right < -10f * s || rect.left > w + 10f * s) continue;

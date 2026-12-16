@@ -463,7 +463,8 @@ final class MiiChannelView extends View {
             veil.setAlpha(Math.round(255 * fade));
             c.drawRect(0, 0, getWidth(), getHeight(), veil);
         }
-        if (running) postInvalidateOnAnimation();
+        // onReady invalidates the white loading screen once the heads have been rendered.
+        if (running && ready) postInvalidateOnAnimation();
         else lastNanos = 0;
     }
 

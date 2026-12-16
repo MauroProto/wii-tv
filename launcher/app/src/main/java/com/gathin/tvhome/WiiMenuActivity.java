@@ -150,7 +150,8 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
     protected void onResume() {
         super.onResume();
         resumed = true;
-        if (appsDirty || miiStore.version() != miiVersion) reloadApps();
+        if (appsDirty) reloadApps();
+        else if (miiStore.version() != miiVersion) menu.updateMiiChannel(miiChannel());
         if (handPending) {
             handPending = false;
             SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
@@ -234,9 +235,10 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
     @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
-        if (level >= TRIM_MEMORY_UI_HIDDEN) menu.trimMemory();
+        boolean background = level >= TRIM_MEMORY_BACKGROUND;
+        if (level >= TRIM_MEMORY_UI_HIDDEN) menu.trimMemory(background);
         // Out of sight with the TV short of memory: the music lets go of its decoder until the menu is back.
-        if (level >= TRIM_MEMORY_BACKGROUND) music.release();
+        if (background) music.release();
     }
 
     @Override
@@ -262,7 +264,7 @@ public class WiiMenuActivity extends Activity implements WiiMenuView.Listener {
 
     @Override
     public boolean onKeyUp(int keyCode, KeyEvent event) {
-        if (menu.handleKeyUp(keyCode)) return true;
+        if (menu.handleKeyUp(event)) return true;
         return super.onKeyUp(keyCode, event);
     }
 

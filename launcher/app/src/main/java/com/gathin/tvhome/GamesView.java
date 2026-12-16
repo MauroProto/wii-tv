@@ -51,6 +51,9 @@ final class GamesView extends View {
     private static final float SHELF_Y = 632f;
     private static final float CART_PX = 8f;
     private static final float PITCH = 250f;
+    /** Half the screen plus the margin drawShelf keeps for a lifted cartridge. */
+    private static final int RADIUS = (int) Math.ceil((960f + PixelArt.CART_W * CART_PX) / PITCH);
+    static final int CART_WINDOW = 2 * RADIUS + 1;
     private static final float TITLE_Y = 742f;
     private static final float SUB_Y = 792f;
     private static final float LEGEND_Y = 850f;
@@ -88,11 +91,14 @@ final class GamesView extends View {
     private final Matrix matrix = new Matrix();
 
     private List<GameList.Game> games = new ArrayList<>();
-    private Bitmap[] carts = new Bitmap[0];
-    /** Each game's GameList.pad, for the legend. */
-    private String[][] pads = new String[0][];
-    private String[][] keys = new String[0][];
+    private final FrameRequest frame = new FrameRequest(this);
+    private final Bitmap[] carts = new Bitmap[CART_WINDOW];
+    private final GameList.Game[] cartGames = new GameList.Game[carts.length];
+    private CharSequence title;
+    private String subtitle;
+    private String[] pad, keys;
     private float[] lift = new float[0];
+    private int firstLift, lastLift;
     private final float[] btnLift = new float[3];
     private boolean hasRetroArch;
     private boolean onShelf;
@@ -163,21 +169,12 @@ final class GamesView extends View {
     void setGames(List<GameList.Game> list, boolean retroArch, String lastPlayed) {
         games = list;
         hasRetroArch = retroArch;
-        carts = new Bitmap[list.size()];
-        pads = new String[list.size()][];
-        keys = new String[list.size()][];
-        for (int i = 0; i < carts.length; i++) {
-            carts[i] = PixelArt.cartridge(list.get(i).color, list.get(i).title);
-            pads[i] = GameList.pad(list.get(i).rom, coin);
-            String[] buttons = GameList.buttons(list.get(i).rom);
-            keys[i] = new String[] {getContext().getString(R.string.games_key_a, buttons[0]),
-                    getContext().getString(R.string.games_key_b, buttons[1]),
-                    getContext().getString(R.string.games_key_menu)};
-        }
         lift = new float[list.size()];
         focus = 0;
         for (int i = 0; i < list.size(); i++) if (list.get(i).rom.equals(lastPlayed)) focus = i;
+        firstLift = lastLift = focus;
         shelfPos = focus;
+        updateInfo();
         onShelf = !list.isEmpty();
         button = onShelf && retroArch ? BTN_PLAY : retroArch ? BTN_RETRO : BTN_MENU;
         handPlaced = false;
@@ -198,6 +195,7 @@ final class GamesView extends View {
 
     void pause() {
         running = false;
+        frame.cancel();
     }
 
     @Override
@@ -205,6 +203,7 @@ final class GamesView extends View {
         super.onSizeChanged(w, h, oldw, oldh);
         if (w <= 0 || h <= 0) return;
         s = w / 1920f;
+        updateInfo();
         hand.setScale(s);
         pillShader = new LinearGradient(0, -BTN_H * s / 2f, 0, BTN_H * s / 2f, 0xFFFFFFFF, 0xFFE9E9E9,
                 Shader.TileMode.CLAMP);
@@ -320,6 +319,7 @@ final class GamesView extends View {
             int n = Math.max(0, Math.min(games.size() - 1, focus + d));
             if (n != focus) {
                 focus = n;
+                updateInfo();
                 sounds.play(WiiSounds.MOVE);
             }
         } else {
@@ -408,9 +408,7 @@ final class GamesView extends View {
             c.drawRect(0, 0, getWidth(), getHeight(), plain);
             plain.setAlpha(255);
         }
-        if (!running) return;
-        if (moving) postInvalidateOnAnimation();
-        else postInvalidateDelayed(33L);
+        if (running) frame.schedule(moving ? 0 : 33L);
     }
 
     /** Moves everything one frame on; true while something moves faster than the meadow. */
@@ -421,12 +419,17 @@ final class GamesView extends View {
         if (Math.abs(focus - pos) < 0.002f) pos = focus;
         if (pos != shelfPos) moving = true;
         shelfPos = pos;
-        for (int i = 0; i < lift.length; i++) {
+        // Only previously lifted cartridges and the new focus can move, even on a long shelf.
+        firstLift = Math.min(firstLift, focus);
+        lastLift = Math.max(lastLift, focus);
+        for (int i = firstLift; i <= lastLift && i < lift.length; i++) {
             float want = onShelf && i == focus ? 1f : 0f;
             float v = Math.abs(want - lift[i]) < 0.003f ? want : lift[i] + (want - lift[i]) * k;
             if (v != lift[i]) moving = true;
             lift[i] = v;
         }
+        while (firstLift < focus && lift[firstLift] == 0f) firstLift++;
+        while (lastLift > focus && lift[lastLift] == 0f) lastLift--;
         for (int b = 0; b < btnLift.length; b++) {
             float want = !onShelf && b == button ? 1f : 0f;
             float v = Math.abs(want - btnLift[b]) < 0.003f ? want : btnLift[b] + (want - btnLift[b]) * k;
@@ -483,6 +486,10 @@ final class GamesView extends View {
         return moving;
     }
 
+    static int firstCart(float position) {
+        return Math.max(0, Math.round(position) - RADIUS);
+    }
+
     private void drawShelf(Canvas c, long now) {
         float cw = PixelArt.CART_W * CART_PX * s, ch = PixelArt.CART_H * CART_PX * s;
         if (games.isEmpty()) {
@@ -501,8 +508,10 @@ final class GamesView extends View {
             stroke.setStrokeCap(Paint.Cap.BUTT);
             return;
         }
+        int first = firstCart(shelfPos);
+        int end = Math.min(games.size(), first + CART_WINDOW);
         for (int pass = 0; pass < 2; pass++) {
-            for (int i = 0; i < carts.length; i++) {
+            for (int i = first; i < end; i++) {
                 if ((i == focus) != (pass == 1)) continue;
                 float cx = (960f + (i - shelfPos) * PITCH) * s;
                 if (cx + cw < 0 || cx - cw > getWidth()) continue;
@@ -539,33 +548,44 @@ final class GamesView extends View {
             r.inset(8f * s, 8f * s);
         }
         pix.setAlpha(Math.round(255 * e));
-        c.drawBitmap(carts[i], null, r, pix);
+        // A sliding window of consecutive indices never shares a slot. A new list may reuse an index.
+        int slot = i % carts.length;
+        GameList.Game game = games.get(i);
+        if (cartGames[slot] != game) {
+            carts[slot] = PixelArt.cartridge(game.color, game.title);
+            cartGames[slot] = game;
+        }
+        c.drawBitmap(carts[slot], null, r, pix);
+    }
+
+    /** Only the focused game has a title and button legend on screen. */
+    private void updateInfo() {
+        GameList.Game game = games.isEmpty() ? null : games.get(focus);
+        text.setTypeface(bold);
+        text.setTextSize(58f * s);
+        title = TextUtils.ellipsize(game == null ? emptyTitle : game.title, text, 1500f * s, TextUtils.TruncateAt.END);
+        subtitle = game == null ? emptyBody : missing;
+        if (game == null || !hasRetroArch) return;
+        String system = GameList.system(game.rom);
+        subtitle = system == null ? game.core : system;
+        pad = GameList.pad(game.rom, coin);
+        String[] buttons = GameList.buttons(game.rom);
+        keys = new String[] {getContext().getString(R.string.games_key_a, buttons[0]),
+                getContext().getString(R.string.games_key_b, buttons[1]),
+                getContext().getString(R.string.games_key_menu)};
     }
 
     private void drawInfo(Canvas c) {
-        String title, sub;
-        int subColor = SOFT;
-        if (games.isEmpty()) {
-            title = emptyTitle;
-            sub = emptyBody;
-        } else {
-            GameList.Game g = games.get(focus);
-            title = g.title;
-            String system = GameList.system(g.rom);
-            sub = !hasRetroArch ? missing : system != null ? system : g.core;
-            if (!hasRetroArch) subColor = WARN;
-        }
         text.setTextAlign(Paint.Align.CENTER);
         text.setTypeface(bold);
         text.setTextSize(58f * s);
         text.setColor(TEXT);
-        CharSequence t = TextUtils.ellipsize(title, text, 1500f * s, TextUtils.TruncateAt.END);
-        c.drawText(t, 0, t.length(), 960f * s, TITLE_Y * s, text);
+        c.drawText(title, 0, title.length(), 960f * s, TITLE_Y * s, text);
         text.setTypeface(regular);
         text.setTextSize(32f * s);
-        text.setColor(subColor);
-        c.drawText(sub, 960f * s, SUB_Y * s, text);
-        if (!games.isEmpty() && hasRetroArch) drawLegend(c, pads[focus], keys[focus]);
+        text.setColor(!games.isEmpty() && !hasRetroArch ? WARN : SOFT);
+        c.drawText(subtitle, 960f * s, SUB_Y * s, text);
+        if (!games.isEmpty() && hasRetroArch) drawLegend(c, pad, keys);
     }
 
     /** The remote's colour buttons, OK and Back as the console's own buttons. */
