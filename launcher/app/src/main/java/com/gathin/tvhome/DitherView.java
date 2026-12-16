@@ -1,6 +1,8 @@
 package com.gathin.tvhome;
 
+import android.app.ActivityManager;
 import android.content.Context;
+import android.content.pm.ConfigurationInfo;
 import android.graphics.Color;
 import android.opengl.GLES30;
 import android.opengl.GLSurfaceView;
@@ -159,6 +161,13 @@ public class DitherView extends GLSurfaceView {
 
     public DitherView(Context context, AttributeSet attrs) {
         super(context, attrs);
+    }
+
+    /** Check before starting the GL thread: on ES 2 TVs EGL can fail before the renderer runs. */
+    static boolean supported(Context context) {
+        ActivityManager manager = context.getSystemService(ActivityManager.class);
+        ConfigurationInfo info = manager == null ? null : manager.getDeviceConfigurationInfo();
+        return info != null && info.reqGlEsVersion >= 0x00030000;
     }
 
     /** Starts the GL thread. Without this call the view stays an inert, never-attached surface. */

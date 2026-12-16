@@ -3,7 +3,7 @@ package com.gathin.tvhome;
 /**
  * Pixels for the channel menu's static parts: the striped backdrop, the blue line, the bottom panel with
  * its button tracks, the two round buttons' bodies and the empty-slot texture. Plain Java over int arrays,
- * so it runs off the UI thread; WiiMenuView wraps the arrays in bitmaps.
+ * so it runs off the UI thread; WiiMenuView copies the pixels into bitmaps.
  *
  * Coordinates are pixels of the 1920 x 1080 reference ("ref px"); s converts them to screen pixels.
  */
@@ -112,9 +112,8 @@ final class WiiBase {
         return delta;
     }
 
-    static int[] backdrop(int w, int h) {
+    static boolean backdrop(int w, int h, PixelRows.Target target) {
         float s = w / 1920f;
-        int[] out = new int[w * h];
         float[] colLine = new float[w], colCos = new float[w], colBase = new float[w], colAmp = new float[w];
         float[] colXm = new float[w];
         boolean[] colRight = new boolean[w];
@@ -134,16 +133,22 @@ final class WiiBase {
         }
         float period = WiiPalette.STRIPE_PERIOD, phase = WiiPalette.STRIPE_PHASE;
         float inv2s2 = 1f / (2f * WiiPalette.STRIPE_SIGMA * WiiPalette.STRIPE_SIGMA);
-        for (int y = 0; y < h; y++) {
+        // Beyond 16 sigma the highlight rounds to zero as a float. Stay clear of the line's AA edge too.
+        float stripesOnly = Math.min(HIGHLIGHT_D - 16f * HIGHLIGHT_SIGMA, -LINE_HALF - 0.5f / s);
+        return PixelRows.render(w, h, target, (y, out, row) -> {
             float ry = (y + 0.5f) / s - 0.5f;
             float ph = ((ry - phase) / period) % 1f;
             if (ph < 0f) ph += 1f;
             float dist = Math.min(ph, 1f - ph) * period;
             float k = (float) Math.exp(-dist * dist * inv2s2);
-            int row = y * w;
             for (int x = 0; x < w; x++) {
                 float dY = ry - colLine[x];
                 float dp = dY * colCos[x];
+                if (dp < stripesOnly) {
+                    int grey = clamp255(colBase[x] + colAmp[x] * k);
+                    out[row + x] = 0xFF000000 | grey * 0x010101;
+                    continue;
+                }
                 float r, g, b;
                 if (dp < 0f) {
                     float hd = dp - HIGHLIGHT_D;
@@ -164,8 +169,7 @@ final class WiiBase {
                 }
                 out[row + x] = 0xFF000000 | (clamp255(r) << 16) | (clamp255(g) << 8) | clamp255(b);
             }
-        }
-        return out;
+        });
     }
 
     /**

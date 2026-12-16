@@ -1020,11 +1020,16 @@ public class WiiMenuView extends View {
         final float bs = s;
         final String label = settingsLabel;
         new Thread(() -> {
-            int[] px = WiiBase.backdrop(bw, bh);
-            Bitmap bg = Bitmap.createBitmap(px, bw, bh, Bitmap.Config.ARGB_8888);
+            Bitmap bg = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
+            if (!WiiBase.backdrop(bw, bh, (px, top, rows) -> {
+                if (gen != buildGen) return false;
+                bg.setPixels(px, 0, bw, 0, top, bw, rows);
+                return true;
+            })) return;
             int size = (int) Math.ceil(2f * (WiiBase.BTN_RING + WiiBase.BTN_RING_HALF + 2f) * bs);
             int[] bp = WiiBase.button(size, bs);
-            Bitmap left = Bitmap.createBitmap(bp, size, size, Bitmap.Config.ARGB_8888).copy(Bitmap.Config.ARGB_8888, true);
+            Bitmap left = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+            left.setPixels(bp, 0, size, 0, 0, size, size);
             Bitmap right = left.copy(Bitmap.Config.ARGB_8888, true);
             drawWordmark(new Canvas(left), size, bs, label);
             drawEnvelope(new Canvas(right), size, bs);

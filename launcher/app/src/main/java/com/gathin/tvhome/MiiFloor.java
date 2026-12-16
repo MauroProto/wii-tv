@@ -64,65 +64,103 @@ final class MiiFloor {
     /** The floor tile's side and the pitch of its 8 x 8 squares, in texels. */
     private static final int TILE = 256, CELL = 32;
 
-    /**
-     * The floor as w x h pixels of a screen w wide, its squares cut from a pack's 256 x 256 floor tile: each
-     * place in a ring takes one of the tile's 64 squares, so the rings keep the original's squares and shading.
-     */
-    static int[] render(int w, int h, int[] tile) {
-        if (tile == null || tile.length != TILE * TILE) return render(w, h);
-        float[][] mips = mips(tile);
+    /** Adjacent pixels usually share a square. Compute its centre and orientation only on a change. */
+    private static final class Square {
+        private int ring = -1, index, count;
+        private double offset;
+        int seed;
+        double cx, cz, cos, sin, half;
+
+        void locate(int k, double x, double z, boolean textured) {
+            if (ring != k) {
+                ring = k;
+                count = (int) Math.round(2 * Math.PI * (k + 0.5));
+                offset = unit(hash(k, 91)) * 2 * Math.PI / count;
+                index = -1;
+            }
+            double angle = Math.atan2(z, x) + offset;
+            if (angle < 0) angle += 2 * Math.PI;
+            int j = (int) (angle / (2 * Math.PI) * count) % count;
+            if (index == j) return;
+            index = j;
+            seed = hash(k, j);
+            double tc = (j + 0.5) * 2 * Math.PI / count - offset;
+            double radius = (k + 0.5) * RING;
+            cx = radius * Math.cos(tc);
+            cz = radius * Math.sin(tc);
+            double rotation = textured ? tc : tc + (unit(seed >>> 8) - 0.5) * 0.36;
+            cos = Math.cos(rotation);
+            sin = Math.sin(rotation);
+            half = RING * 0.38 * (0.95 + 0.1 * unit(seed >>> 4));
+        }
+    }
+
+    /** The plain floor, or the same rings cut from a pack's 8 x 8 squares when a 256 x 256 tile is present. */
+    static boolean render(int w, int h, int[] tile, PixelRows.Target target) {
+        float[][] mips = tile != null && tile.length == TILE * TILE ? mips(tile) : null;
         double s = w / 1920.0;
         double texPerUnit = CELL / RING;
-        int[] out = new int[w * h];
         float[] rgb = new float[3];
-        double[] cov = new double[1];
-        for (int y = 0; y < h; y++) {
+        double[] one = new double[1];
+        Square square = new Square();
+        return PixelRows.render(w, h, target, (y, out, row) -> {
             double ry = (y + 0.5) / s;
             double a = PITCH + Math.atan((ry - CY) / F);
-            int row = y * w;
             if (a <= 0.02) {
-                for (int x = 0; x < w; x++) out[row + x] = 0xFFFFFFFF;
-                continue;
+                java.util.Arrays.fill(out, row, row + w, mips == null ? 0xFF000000 | WHITE : 0xFFFFFFFF);
+                return;
             }
             double d = H / Math.tan(a);
             double zc = (H / Math.sin(a)) * Math.cos(a - PITCH);
             double z = CAM_Z + d;
             double pxPerUnit = F / zc * s;
+            // Ground covered by one pixel: across, and stretched along Z by the tilt.
             double fw = Math.sqrt((1.0 / pxPerUnit) * (1.0 / (pxPerUnit * Math.sin(a))));
-            double level = Math.log(Math.max(1e-6, fw * texPerUnit)) / Math.log(2);
+            double soft = Math.max(fw * 1.1, 0.03);
+            double level = mips == null ? 0 : Math.log(Math.max(1e-6, fw * texPerUnit)) / Math.log(2);
             for (int x = 0; x < w; x++) {
                 double gx = ((x + 0.5) / s - CX) * zc / F;
                 double r = Math.hypot(gx, z);
                 int k = (int) (r / RING);
                 if (k < CENTRE_RINGS) {
-                    // Each checkerboard square is flat: the middle of one of the tile's squares, averaged.
-                    int hh = checker(gx, z, fw, cov);
-                    trilinear(mips, (hh & 7) * CELL + CELL / 2.0, ((hh >>> 3) & 7) * CELL + CELL / 2.0, 3, rgb);
-                    for (int ch = 0; ch < 3; ch++) rgb[ch] = (float) (255 + (rgb[ch] - 255) * cov[0]);
-                    out[row + x] = shade(rgb, r);
-                    continue;
+                    int hh = checker(gx, z, fw, one);
+                    if (mips == null) {
+                        plainColor(hh, one[0], rgb);
+                    } else {
+                        // Each checkerboard square uses the average at the centre of one texture square.
+                        trilinear(mips, (hh & 7) * CELL + CELL / 2.0, ((hh >>> 3) & 7) * CELL + CELL / 2.0, 3, rgb);
+                        for (int ch = 0; ch < 3; ch++) rgb[ch] = (float) (255 + (rgb[ch] - 255) * one[0]);
+                    }
+                } else {
+                    square.locate(k, gx, z, mips != null);
+                    double dx = gx - square.cx, dz = z - square.cz;
+                    double u = dx * square.cos + dz * square.sin, v = -dx * square.sin + dz * square.cos;
+                    if (mips == null) {
+                        double cov = 0.5 - (Math.max(Math.abs(u), Math.abs(v)) - square.half) / soft;
+                        plainColor(square.seed, Math.max(0, Math.min(1, cov)), rgb);
+                    } else {
+                        double du = v * texPerUnit, dv = u * texPerUnit;
+                        if (Math.abs(du) >= CELL / 2.0 || Math.abs(dv) >= CELL / 2.0) {
+                            out[row + x] = 0xFFFFFFFF;
+                            continue;
+                        }
+                        double tx = (square.seed & 7) * CELL + CELL / 2.0 + du;
+                        double ty = ((square.seed >>> 3) & 7) * CELL + CELL / 2.0 + dv;
+                        trilinear(mips, tx, ty, level, rgb);
+                    }
                 }
-                int n = (int) Math.round(2 * Math.PI * (k + 0.5));
-                double off = unit(hash(k, 91)) * 2 * Math.PI / n;
-                double th = Math.atan2(z, gx) + off;
-                if (th < 0) th += 2 * Math.PI;
-                int j = (int) (th / (2 * Math.PI) * n) % n;
-                int hh = hash(k, j);
-                double tc = (j + 0.5) * 2 * Math.PI / n - off;
-                double rc = (k + 0.5) * RING;
-                double dx = gx - rc * Math.cos(tc), dz = z - rc * Math.sin(tc);
-                double cr = Math.cos(tc), sr = Math.sin(tc);
-                double du = (-dx * sr + dz * cr) * texPerUnit, dv = (dx * cr + dz * sr) * texPerUnit;
-                if (Math.abs(du) >= CELL / 2.0 || Math.abs(dv) >= CELL / 2.0) {
-                    out[row + x] = 0xFFFFFFFF;
-                    continue;
-                }
-                double tx = (hh & 7) * CELL + CELL / 2.0 + du, ty = ((hh >>> 3) & 7) * CELL + CELL / 2.0 + dv;
-                trilinear(mips, tx, ty, level, rgb);
                 out[row + x] = shade(rgb, r);
             }
+        });
+    }
+
+    private static void plainColor(int seed, double coverage, float[] rgb) {
+        int color = TILES[(seed >>> 20) & 7];
+        for (int ch = 0; ch < 3; ch++) {
+            int shift = 16 - 8 * ch;
+            int t = (color >> shift) & 255, wh = (WHITE >> shift) & 255;
+            rgb[ch] = (float) (wh + (t - wh) * coverage);
         }
-        return out;
     }
 
     /**
@@ -214,63 +252,5 @@ final class MiiFloor {
             float top = p00 + (p10 - p00) * fx, bottom = p01 + (p11 - p01) * fx;
             out[ch] += weight * (top + (bottom - top) * fy);
         }
-    }
-
-    /** The floor as w x h pixels of a screen w wide (any size; the camera is in reference pixels). */
-    static int[] render(int w, int h) {
-        double s = w / 1920.0;
-        int[] out = new int[w * h];
-        float[] rgb = new float[3];
-        double[] one = new double[1];
-        for (int y = 0; y < h; y++) {
-            double ry = (y + 0.5) / s;
-            double a = PITCH + Math.atan((ry - CY) / F);
-            int row = y * w;
-            if (a <= 0.02) {
-                for (int x = 0; x < w; x++) out[row + x] = 0xFF000000 | WHITE;
-                continue;
-            }
-            double d = H / Math.tan(a);
-            double zc = (H / Math.sin(a)) * Math.cos(a - PITCH);
-            double z = CAM_Z + d;
-            double pxPerUnit = F / zc * s;
-            // Ground covered by one pixel: across, and stretched along Z by the tilt.
-            double fw = Math.sqrt((1.0 / pxPerUnit) * (1.0 / (pxPerUnit * Math.sin(a))));
-            double soft = Math.max(fw * 1.1, 0.03);
-            for (int x = 0; x < w; x++) {
-                double gx = ((x + 0.5) / s - CX) * zc / F;
-                double r = Math.hypot(gx, z);
-                int k = (int) (r / RING);
-                double cov;
-                int hh;
-                if (k < CENTRE_RINGS) {
-                    hh = checker(gx, z, fw, one);
-                    cov = one[0];
-                } else {
-                    int n = (int) Math.round(2 * Math.PI * (k + 0.5));
-                    double off = unit(hash(k, 91)) * 2 * Math.PI / n;
-                    double th = Math.atan2(z, gx) + off;
-                    if (th < 0) th += 2 * Math.PI;
-                    int j = (int) (th / (2 * Math.PI) * n) % n;
-                    hh = hash(k, j);
-                    double tc = (j + 0.5) * 2 * Math.PI / n - off;
-                    double rc = (k + 0.5) * RING;
-                    double dx = gx - rc * Math.cos(tc), dz = z - rc * Math.sin(tc);
-                    double rot = tc + (unit(hh >>> 8) - 0.5) * 0.36;
-                    double cr = Math.cos(rot), sr = Math.sin(rot);
-                    double u = dx * cr + dz * sr, v = -dx * sr + dz * cr;
-                    double half = RING * 0.38 * (0.95 + 0.1 * unit(hh >>> 4));
-                    cov = 0.5 - (Math.max(Math.abs(u), Math.abs(v)) - half) / soft;
-                }
-                cov = cov < 0 ? 0 : cov > 1 ? 1 : cov;
-                int tile = TILES[(hh >>> 20) & 7];
-                for (int ch = 0; ch < 3; ch++) {
-                    int t = (tile >> (16 - 8 * ch)) & 255, wh = (WHITE >> (16 - 8 * ch)) & 255;
-                    rgb[ch] = (float) (wh + (t - wh) * cov);
-                }
-                out[row + x] = shade(rgb, r);
-            }
-        }
-        return out;
     }
 }

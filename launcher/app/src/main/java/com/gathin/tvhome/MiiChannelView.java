@@ -68,7 +68,7 @@ final class MiiChannelView extends View {
     private Runnable fadeMid;
     private String hint, hintShown;
     private float hintAlpha;
-    private int floorGen;
+    private volatile int floorGen;
     /** The pack's floor tile, 256 x 256 ARGB, or null to draw the squares. */
     private int[] floorTile;
     private float s = 1f;
@@ -138,8 +138,12 @@ final class MiiChannelView extends View {
         final int gen = ++floorGen;
         new Thread(() -> {
             Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
-            int[] px = MiiFloor.render(w, h, floorTile);
-            Bitmap b = Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888);
+            Bitmap b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            if (!MiiFloor.render(w, h, floorTile, (px, top, rows) -> {
+                if (gen != floorGen) return false;
+                b.setPixels(px, 0, w, 0, top, w, rows);
+                return true;
+            })) return;
             post(() -> {
                 if (gen == floorGen) plaza.setFloor(b);
             });
@@ -166,6 +170,7 @@ final class MiiChannelView extends View {
     }
 
     void release() {
+        floorGen++;
         audio.release();
         music.release();
         sounds.release();
